@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Cosmic Recorder
+GenericName=Screen Recorder
+Comment=Record your screen — full screen, a region, or any output, with audio
+Exec=cosmic-recorder
+Icon=cosmic-recorder
+Terminal=false
+Categories=AudioVideo;Recorder;
+Keywords=screen;recorder;capture;screencast;video;
+StartupNotify=false

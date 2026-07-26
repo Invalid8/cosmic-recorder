@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Cosmic Recorder
+Comment=Screen recorder controls in the panel
+Type=Application
+Exec=cosmic-recorder-applet
+Terminal=false
+Categories=COSMIC;
+Keywords=COSMIC;Applet;Screen;Recorder;Capture;
+Icon=cosmic-recorder
+StartupNotify=true
+NoDisplay=true
+X-CosmicApplet=true

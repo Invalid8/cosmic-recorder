@@ -1,0 +1,106 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[semantic versioning](https://semver.org/).
+
+## [0.2.0] — 2026-07-26
+
+The stabilisation release: the recording engine no longer leaks capture
+sessions, no longer corrupts files on quit or pause, and no longer breaks on a
+save folder with a space in its name. The app also stopped depending on
+external programs being installed.
+
+### Fixed
+
+- **Recordings were much shorter than the time they ran for.** The compositor
+  sends a frame only when the screen changes, but those frames came out evenly
+  spaced at the caps framerate — so idle time was silently compressed out of the
+  timeline instead of preserved. Measured: 60 s of recording produced a **25.8 s
+  file**. A `videorate` stage now pins the output to a constant 30 fps,
+  duplicating frames to fill gaps, so wall time and video duration match.
+  Verified: 150 s recording → 149.87 s file, audio and video within 30 ms. The
+  file is also smaller than before, since 60 fps was wasted on a screen that
+  rarely changes that fast.
+- **An empty recording could be reported as "Saved".** If the capture stream was
+  granted but delivered no frames, `mp4mux` wrote a zero-byte file and the
+  recording reported success. A recording now fails with an actionable message
+  if no frame arrives within 8 s, and the output is rejected if it is too small
+  to be playable.
+- **A save folder containing a space produced no recording at all.** The
+  pipeline was assembled as a `gst-launch` string, and its parser tokenises on
+  whitespace — so `~/My Videos` was a syntax error. The pipeline is now built
+  element by element, with paths and device names passed as typed property
+  values.
+- **Every recording leaked a live screen-capture session.** ashpd's `Session`
+  has no `Drop` impl and its D-Bus connection is process-wide, so dropping the
+  handle closed nothing: the compositor kept capturing until the app exited,
+  once per recording. Sessions are now closed on every exit path.
+- **The dock appeared in the finished video after a force-stop.** The UI was
+  revealed the moment the abort was *requested*, while the pipeline was still
+  running. It now stays hidden until the pipeline confirms it is dead.
+- **The screen-share permission dialog was captured on first run.** The portal
+  was negotiated inside the recording, so the dialog appeared after the
+  countdown had already finished. It is now negotiated before the countdown.
+- **Terminating mid-recording left an unplayable file.** The process exited
+  without sending EOS, so `mp4mux` never wrote its header. This applied both to
+  the Quit button *and* to `SIGTERM`/`SIGINT`, which had no handler at all — so
+  a logout, a shutdown or a plain `kill` corrupted the recording. Every
+  termination path now finalises the file first, bounded by a timer.
+- **Pause corrupted the timeline.** Pausing a *live* pipeline does not stop
+  live sources or the clock, so the file gained a frozen frame and desynced
+  audio for the length of the pause. Pause now drops buffers and shifts
+  subsequent timestamps, leaving no gap. Verified: 13 s of recording with 6 s
+  paused yields a 7.25 s file, not a 13 s one.
+- **Two audio devices with the same truncated label were interchangeable.**
+  Selection matched on the displayed string, so picking the second silently
+  chose the first. Options now carry their own identity.
+- **A stale pidfile could signal an unrelated process.** `--stop` checked only
+  that the pid existed, and the kernel recycles pids. It now verifies the
+  process is actually this program.
+- Every tray menu click leaked a zombie process, and every region recording
+  could orphan a click-through overlay that no longer had a parent.
+- `crop_values` could panic on a degenerate stream size.
+- The save folder is created if it has been moved or deleted since it was
+  chosen, instead of failing opaquely at pipeline start.
+- Editing COSMIC's shortcut config is now refused unless the file has the
+  expected shape, rather than risking invalid RON that would break every
+  custom shortcut the user has.
+- **The `.deb` would not configure.** It declared a dependency on
+  `gstreamer1.0-pulseaudio`, which is not where `pulsesrc` ships on Ubuntu
+  24.04 — it is in `gstreamer1.0-plugins-good`. Plugin dependencies are now
+  verified with `dpkg -S` against the `.so` each element actually loads, and
+  library dependencies are computed by `dpkg-shlibdeps` rather than
+  hand-listed.
+
+### Changed
+
+- **No more shelling out to other programs.** `pactl` (audio devices),
+  `cosmic-randr` (screen size) and `kill` (signals) are replaced by GStreamer's
+  own device registry, a direct `wl_output`/`xdg_output` query, and `libc::kill`
+  — all from libraries the project already links. See
+  [docs/runtime-dependencies.md](docs/runtime-dependencies.md).
+- Video bitrate scales with output resolution instead of being fixed at
+  8 Mbit/s.
+- `--ui-state` and the staged preview data it renders are behind a `dev-ui`
+  cargo feature, off by default, so a fabricated recording cannot reach a user.
+- `libcosmic` is pinned to an explicit git revision.
+- The product name is "Cosmic Recorder" everywhere; the desktop entry no longer
+  says "Cosmo Recorder".
+
+### Added
+
+- `--version` and `--check`. The latter reports which GStreamer elements,
+  encoders and audio devices this machine actually has, without recording
+  anything.
+- `docs/` — how each library is used here, what is tunable, and a catalogue of
+  known defects with causes.
+- `packaging/build-deb.sh` and a GPL-3.0-or-later `LICENSE`.
+
+## [0.1.0]
+
+Initial version: floating dock, region and full-screen capture, mic/system/
+mixed audio, pause, quality cap, panel indicator, COSMIC panel applet, CLI
+mode.
+
+[0.2.0]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.2.0

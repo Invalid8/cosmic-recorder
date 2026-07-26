@@ -1,0 +1,7 @@
+/target
+# Built packages (packaging/build-deb.sh)
+/dist
+# Local screenshots kept for reproducing issues, not part of the source
+/.issues-image
+# Per-machine tool permissions
+/.claude

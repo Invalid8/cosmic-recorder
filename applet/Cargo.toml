@@ -1,0 +1,16 @@
+[package]
+name = "cosmic-recorder-applet"
+description = "COSMIC panel applet for Cosmic Recorder"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Pinned: libcosmic is a fast-moving pre-1.0 git dependency, and tracking the
+# branch means any `cargo update` silently changes what this builds against.
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "0eef591171c6c449b99fe0966571cd3ea3507919", default-features = false, features = [
+    "applet",
+    "tokio",
+    "wayland",
+] }
