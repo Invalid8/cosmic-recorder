@@ -179,7 +179,6 @@ src/
   recorder.rs  — the engine: portal session, pipeline, record/stop, pause + mute
   app.rs       — the dock UI (iced + iced_layershell)
   outputs.rs   — the screen's logical size, straight from the compositor
-  overlay.rs   — the click-through region border
   tray.rs      — the panel status indicator (StatusNotifierItem)
   theme.rs     — design tokens and widget styles
   icons.rs     — the embedded Lucide icon font

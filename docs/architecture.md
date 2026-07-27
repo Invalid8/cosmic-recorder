@@ -4,7 +4,7 @@
 
 | Binary | Crate | Role |
 |---|---|---|
-| `cosmic-recorder` | root | the dock UI, the recording engine, the CLI, and the region-border overlay — all one executable, selected by argv |
+| `cosmic-recorder` | root | the dock UI, the recording engine and the CLI, all one executable, selected by argv |
 | `cosmic-recorder-applet` | `applet/` | a COSMIC panel applet that shells out to the above |
 
 The root binary has four entry modes, dispatched in `main()`:
@@ -14,7 +14,6 @@ cosmic-recorder                 → GUI (or signal an existing instance)
 cosmic-recorder --record        → GUI + start recording (or toggle an existing instance)
 cosmic-recorder --stop          → signal the running instance to stop
 cosmic-recorder --cli [opts]    → headless, record until Ctrl+C
-cosmic-recorder --overlay X,Y,WxH → internal: the region border process
 ```
 
 ## Single-instance and signalling
@@ -39,16 +38,17 @@ The virtue of this design is that "stop a recording you cannot see" works from
 a keyboard shortcut, a terminal, the applet and the tray by exactly one code
 path. The costs:
 
-- a stale pidfile whose pid has been recycled means signalling **an unrelated
-  process**. `running_instance()` only checks that `/proc/<pid>` exists, not
-  that it is us. Reading `/proc/<pid>/comm` closes that hole.
+- signals are the only channel, so `running_instance()` verifies
+  `/proc/<pid>/comm` before sending — the kernel recycles pids, and a stale
+  pidfile would otherwise signal an unrelated process.
 - signals carry no payload, so the tray resorts to signalling *itself* to get
   events into the UI thread — see [libraries/zbus-tray.md](libraries/zbus-tray.md) §4.
 - there is a launch/launch race on the pidfile. Harmless in practice.
 
-Super+Shift+S is registered by `ensure_stop_shortcut()`, which **edits COSMIC's
-own RON shortcut config** by string insertion before the final `}`. It works on
-a well-formed file; it is not a parser, and it has no uninstall path.
+Super+Shift+S is registered by `shortcut::ensure()`, which edits **COSMIC's own
+RON shortcut config**. It splits the map structurally, re-emits other entries
+byte-identically, and refuses when it cannot be certain. `--remove-shortcut`
+undoes it.
 
 ## Surfaces
 
@@ -64,11 +64,10 @@ Mode::RegionSelect  fullscreen
 Mode::RegionReady   fullscreen
 ```
 
-Plus, during a **region** recording only, a second process
-(`--overlay`) drawing a click-through border. It is a separate process purely
-because `events_transparent` is creation-time only in the settings struct — a
-constraint that the `SetInputRegion` action and the `daemon` build pattern both
-lift. See [libraries/iced-layershell.md](libraries/iced-layershell.md) §2.
+During a **region** recording the surface goes fullscreen and draws the border
+itself, using `LayerShellCustomAction::SetInputRegion` to keep everything
+except the pill click-through. Every other mode restores a full input region on
+morph — leaving a stale one would make the dock click-dead.
 
 Every mode change is a surface resize, and every surface resize risks the
 compositor flashing the stale buffer at the new geometry. `morph_soft()` works
@@ -85,8 +84,8 @@ design px ──× screen_w/1280──▶ logical px ──× stream/reference�
 (design.pen)                   (cursor, surface)                  (the video)
 ```
 
-- **design → logical** is `App::scale`, clamped to `[1.0, 2.5]`, computed from
-  a screen width obtained by parsing `cosmic-randr list`.
+- **design → logical** is `App::scale`, clamped to `[1.0, 2.5]`, from
+  `outputs::logical_size()` (`xdg_output`).
 - **logical → stream** is `Region::scaled(reference, stream)`, applied in
   `build_pipeline` only when the two differ. `reference` is the region overlay's
   surface size (`overlay_size`), falling back to the detected screen size.
@@ -94,22 +93,21 @@ design px ──× screen_w/1280──▶ logical px ──× stream/reference�
   frame and rounds down to even numbers for H.264.
 
 What is missing from this chain is the **output origin**. `Stream::position()`
-gives it and is never read, so on a multi-monitor desktop the crop is offset by
-the granted output's position. See
+is read and warned about but not corrected for, so on a multi-monitor desktop a
+region can be cropped from the wrong output. See
 [libraries/ashpd-portals.md](libraries/ashpd-portals.md) §4.
 
 ## One recording, end to end
 
 ```
  user presses record
-   └─ begin_countdown()                    mode = Countdown, 3 … 2 … 1
+   └─ request_recording()                  PORTAL DIALOG happens HERE
+       └─ begin_countdown()                mode = Countdown, 3 … 2 … 1
        └─ start_recording()                mode = Compact, generation += 1
-           ├─ spawn --overlay child        (region recordings only)
            ├─ Task::perform(record(…))     ── the async recording future
            │    ├─ gst::init()
-           │    ├─ open_portal_stream()    ── PORTAL DIALOG happens HERE
-           │    │     create_session → select_sources → start → open_pipe_wire_remote
-           │    ├─ build_pipeline()        ── format a gst-launch string
+           │    │  (the portal was already negotiated, before the countdown)
+           │    ├─ build()                 ── element by element, no launch string
            │    ├─ set_state(Playing)
            │    ├─ started.send((path, stream_size))  ─▶ Message::Started
            │    └─ run_until_stopped()     ── select! over stop / control / bus
@@ -123,14 +121,9 @@ the granted output's position. See
    └─ press after 3 s:  Control::Abort ─▶ pipeline torn down, partial file deleted
 ```
 
-Two details in there are the reason for two whole mechanisms:
-
-- **The portal dialog happens after the countdown.** On a first run the dialog
-  is therefore on screen while the recording is nominally running, and lands in
-  the video. Negotiating before the countdown fixes it.
-- **`generation`** exists because a `Finished` from an abandoned recording can
-  arrive after a new one has started. Every result is checked against the
-  current generation before it is allowed to change any state.
+**`generation`** exists because a `Finished` from an abandoned recording can
+arrive after a new one has started. Every result is checked against the current
+generation before it is allowed to change any state.
 
 ## State that is easy to get wrong
 

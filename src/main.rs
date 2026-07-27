@@ -3,7 +3,6 @@ mod cli;
 mod config;
 mod icons;
 mod outputs;
-mod overlay;
 mod recorder;
 mod shortcut;
 mod theme;
@@ -114,13 +113,6 @@ fn main() -> Result<()> {
             }
             Err(e) => bail!("{e}"),
         };
-    }
-
-    // Internal: the click-through region border drawn during a recording.
-    // Runs alongside the main instance, so it must skip the pidfile logic.
-    if let Some(i) = args.iter().position(|a| a == "--overlay") {
-        let value = args.get(i + 1).map(String::as_str).unwrap_or_default();
-        return overlay::run(Region::parse(value)?);
     }
 
     if args.iter().any(|a| a == "--stop") {

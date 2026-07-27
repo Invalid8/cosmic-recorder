@@ -2,8 +2,8 @@
 
 `iced = { version = "0.14", features = ["tokio"] }`
 
-iced is an Elm-architecture GUI toolkit. The whole UI in `src/app.rs` and
-`src/overlay.rs` is four functions and one struct:
+iced is an Elm-architecture GUI toolkit. The whole UI in `src/app.rs` is four
+functions and one struct:
 
 ```rust
 struct App { … }                              // all mutable state
@@ -40,7 +40,7 @@ Task::perform(some_future, |out| Message::X(out))
 ```rust
 Task::perform(async move {
     Message::Finished(generation,
-        recorder::record(config, started_tx, stop_rx, control_rx)
+        recorder::record(config, stream, started_tx, stop_rx, control_rx)
             .await.map_err(|e| e.to_string()))
 }, |m| m)
 ```
