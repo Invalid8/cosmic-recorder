@@ -79,21 +79,7 @@ Mitigated by sizing the settings surface generously.
 **Fix:** `LayerShellCustomAction::NewMenu`, which creates a real `xdg_popup`
 that the compositor keeps on screen.
 
-### 5. COSMIC's shortcut config is edited by string splicing
-
-`ensure_stop_shortcut()` writes into
-`~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom` — **another
-application's file** — without parsing it.
-
-It now refuses unless the file is empty or is a map whose last entry ends in a
-comma (the shape `cosmic-settings` writes), so it no longer risks producing
-invalid RON that would break every custom shortcut the user has. But it is still
-pattern-matching, not parsing, and **there is no removal path**: uninstalling
-leaves a shortcut pointing at a binary that no longer exists.
-
-**Fix:** parse the RON properly, and remove the entry on uninstall.
-
-### 6. The region border is a separate process
+### 5. The region border is a separate process
 
 The click-through border drawn during a region recording is a child process
 (`--overlay X,Y,WxH`), because `events_transparent` is creation-time only in
@@ -120,7 +106,6 @@ exercised in normal use.
 | **The dock appearing in the video after a force-stop** (the original bug report) | Force-stop needs a genuinely stuck pipeline — stop pressed twice more than 3 s apart while the pipeline refuses to finalise. Every stop under test succeeded normally, so the path never ran. |
 | GUI region selection and cropping | Requires dragging a rectangle on the overlay; only the CLI `--region` path was measured. |
 | Settings dropdown device identity | Requires opening settings and choosing between two similarly-named devices. |
-| The `ensure_stop_shortcut` guard | The development machine's shortcut file already contains the entry, so the function short-circuits before reaching the new logic. |
 | The panel applet | Rebuilt and confirmed to start without crashing, but never run embedded in a real COSMIC panel. |
 
 ---

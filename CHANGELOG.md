@@ -63,9 +63,13 @@ external programs being installed.
 - `crop_values` could panic on a degenerate stream size.
 - The save folder is created if it has been moved or deleted since it was
   chosen, instead of failing opaquely at pipeline start.
-- Editing COSMIC's shortcut config is now refused unless the file has the
-  expected shape, rather than risking invalid RON that would break every
-  custom shortcut the user has.
+- **COSMIC's shortcut config was edited by string splicing.** `rfind('}')`
+  could match a brace inside a `Spawn("…")` command, and appending to a file
+  whose last entry lacked a trailing comma produced invalid RON — breaking
+  every custom shortcut the user has. It is now split into top-level entries
+  by a scanner that tracks nesting *and* string literals, and re-emitted
+  byte-identically. Added `--remove-shortcut`, so uninstalling no longer
+  leaves a shortcut pointing at a missing binary.
 - **The `.deb` would not configure.** It declared a dependency on
   `gstreamer1.0-pulseaudio`, which is not where `pulsesrc` ships on Ubuntu
   24.04 — it is in `gstreamer1.0-plugins-good`. Plugin dependencies are now

@@ -1,21 +1,13 @@
 //! The output's logical size, asked of the compositor directly.
 //!
-//! The dock's initial anchor and margin have to be computed *before* any
-//! surface exists, so the size cannot come from a surface configure event.
-//! This used to shell out to `cosmic-randr list` and parse its human-readable,
-//! ANSI-coloured output — which meant depending on a COSMIC-only binary being
-//! installed, and on its output format not changing.
-//!
-//! `zxdg_output_v1::logical_size` is that number, from the compositor, in
-//! exactly the coordinate space the layer surface will be positioned in. One
-//! connection, two roundtrips, no subprocess, and it works on any
-//! wlroots-style compositor.
+//! The dock's initial anchor is computed before any surface exists, so this
+//! cannot come from a configure event. Replaces parsing `cosmic-randr list`:
+//! one connection, two roundtrips, and it works on any wlroots compositor.
 
 use wayland_client::protocol::{wl_output, wl_registry};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 
-/// Fallback when there is no Wayland display or no output reports a size.
 /// A wrong guess only mis-scales the UI; it can never block the screen.
 const FALLBACK: (u32, u32) = (1920, 1080);
 
@@ -78,13 +70,8 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ()> for Outputs {
 delegate_noop!(Outputs: ignore wl_output::WlOutput);
 delegate_noop!(Outputs: zxdg_output_manager_v1::ZxdgOutputManagerV1);
 
-/// The logical size of the output the dock will appear on.
-///
-/// Returns the *smallest* advertised output rather than the first: the layer
-/// surface lands on whichever output is active, we cannot know which that is
-/// before it exists, and sizing the UI for a screen larger than the real one
-/// would push controls off the edge. Undersizing merely makes it a little
-/// small on the larger screen.
+/// The *smallest* advertised output: we cannot know which one the surface will
+/// land on, and oversizing pushes controls off the edge — undersizing does not.
 pub fn logical_size() -> (u32, u32) {
     query().unwrap_or(FALLBACK)
 }

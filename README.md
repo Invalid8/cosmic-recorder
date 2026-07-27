@@ -128,6 +128,7 @@ cosmic-recorder --record        launch and start recording (toggles if running)
 cosmic-recorder --stop          stop the running instance's recording
 cosmic-recorder --cli           record in the terminal until Ctrl+C
 cosmic-recorder --check         report available encoders and devices
+cosmic-recorder --remove-shortcut  remove the Super+Shift+S shortcut
 cosmic-recorder --version
 
 # with --cli

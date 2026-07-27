@@ -1,10 +1,7 @@
-//! Recording indicator in the panel's status area, via the
-//! StatusNotifierItem protocol (COSMIC's status-area applet speaks it).
+//! Recording indicator in the panel's status area (StatusNotifierItem).
 //!
-//! The item is a live pixmap — a red dot with the elapsed timer beside it,
-//! redrawn every second — and its menu offers Pause/Resume and Stop. It
-//! exists only while a recording runs. Actions reach the app through the
-//! same signal paths as `--stop`: SIGUSR1 stops, SIGUSR2 toggles pause.
+//! Exists only while a recording runs. Actions reach the app through the same
+//! signals as `--stop`: SIGUSR1 stops, SIGUSR2 toggles pause.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -14,11 +11,7 @@ use anyhow::Result;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Structure, Value};
 
-/// Deliver a signal to ourselves, which the app picks up through the same
-/// subscriptions `cosmic-recorder --stop` reaches it by.
-///
-/// This used to fork a `kill` process — one zombie per menu click, since the
-/// child was never reaped, plus a dependency on a `kill` binary in PATH.
+/// Used to fork a `kill` process: one zombie per menu click.
 fn signal_self(signal: i32) {
     // SAFETY: `raise` only ever delivers a signal to the calling process.
     unsafe {
@@ -323,9 +316,7 @@ impl Menu {
 
 // ── lifecycle ────────────────────────────────────────────────────────────
 
-/// Publish the indicator and keep its timer live from `updates`
-/// (seconds, paused). Dropping the returned connection — and the update
-/// sender — removes the item from the panel.
+/// Dropping the returned connection removes the item from the panel.
 pub async fn start(
     mut updates: tokio::sync::watch::Receiver<(u64, bool)>,
 ) -> Result<zbus::Connection> {

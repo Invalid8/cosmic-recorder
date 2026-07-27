@@ -1,32 +1,16 @@
-//! The Cosmic dock: a wlr-layer-shell surface pinned above every workspace,
-//! following the flow in design/design.pen. One surface morphs between the
-//! dock, the settings panel, the compact recording pill, the countdown card,
-//! and a fullscreen region overlay (layer surfaces are per-output, so
-//! re-anchoring the same surface is simpler than juggling several).
+//! The Cosmic dock: one wlr-layer-shell surface, morphed between the dock,
+//! settings panel, compact pill, countdown card and region overlay.
 //!
-//! The design is drawn on a 1280-wide desktop; every dimension below is in
-//! design pixels and multiplied by `App::scale` (screen width / 1280) so the
-//! UI keeps the design's proportions on real screens. The screen size is read
-//! from `cosmic-randr` before the surface exists — never from a probe
-//! surface, which would cover (and block clicks on) the whole desktop while
-//! waiting for a resize event the compositor may never send.
+//! Dimensions are design pixels from design/design.pen (a 1280-wide desktop),
+//! multiplied by `App::scale`. Screen size comes from [`outputs`] before any
+//! surface exists.
 //!
-//! Dragging: while the grip handle is held, the surface goes fullscreen and
-//! the bar is drawn at the cursor — pure re-rendering, no compositor
-//! round-trips — then re-anchors where it was dropped. Panels (picker,
-//! settings) open above the dock normally, or below it when the dock has
-//! been dragged to the top half of the screen.
+//! Dragging goes fullscreen and draws the bar at the cursor — pure
+//! re-rendering, no compositor round-trips — then re-anchors on drop.
 //!
-//! Recording starts behind a 3-2-1 countdown. With "Recorder in video"
-//! hidden (the default) the UI vanishes entirely during recording; stopping
-//! happens via Super+Shift+S (a COSMIC custom shortcut registered on first
-//! run), by launching the app again, or `cosmic-recorder --stop` — all of
-//! which deliver SIGUSR1 to the running instance.
-//!
-//! The portal is negotiated *before* the countdown, not inside the recording.
-//! `Screencast::start` is what makes COSMIC show its "Share your screen?"
-//! dialog, so doing it later meant that on a first run the dialog appeared
-//! while the recording was already running — and was captured in the video.
+//! The portal is negotiated *before* the countdown: `Screencast::start` is
+//! what shows the permission dialog, and doing it later put that dialog in
+//! the video.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -76,7 +60,7 @@ pub fn run(initial_state: Option<String>, record_now: bool) -> Result<()> {
         .dock_pos
         .filter(|(x, y)| *x >= 0.0 && *x <= screen.0 as f32 && *y >= 0.0 && *y <= screen.1 as f32)
         .unwrap_or((screen.0 as f32 / 2.0, INITIAL_BOTTOM * scale));
-    let shortcut_registered = ensure_stop_shortcut();
+    let shortcut_registered = crate::shortcut::ensure();
     let (anchor, size, margin) = if target == Mode::RegionSelect {
         (
             Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
@@ -135,52 +119,6 @@ pub fn apply_accent(config: &AppConfig) {
     }
 }
 
-/// Register Super+Shift+S → `cosmic-recorder --stop` as a COSMIC custom
-/// shortcut, so a fully hidden recording can be stopped from the keyboard.
-/// Idempotent: leaves the file alone once the command is present.
-///
-/// This edits **another application's** config file, and it is not a RON
-/// parser. It therefore refuses rather than guesses: the entry is only spliced
-/// in when the file is empty, or is a map whose last entry ends in a comma —
-/// the shape `cosmic-settings` writes. Anything else is left untouched, since
-/// producing invalid RON here would break every custom shortcut the user has.
-fn ensure_stop_shortcut() -> bool {
-    const ENTRY: &str = "    (\n        modifiers: [\n            Super,\n            Shift,\n        \
-                         ],\n        key: \"s\",\n        description: Some(\"Stop Cosmic Recorder\"),\
-                         \n    ): Spawn(\"cosmic-recorder --stop\"),\n";
-
-    let Some(config_dir) = dirs::config_dir() else {
-        return false;
-    };
-    let path = config_dir.join("cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom");
-    let current = std::fs::read_to_string(&path).unwrap_or_else(|_| String::from("{\n}"));
-    if current.contains("cosmic-recorder --stop") {
-        return true;
-    }
-
-    let trimmed = current.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return false;
-    }
-    let body = trimmed[1..trimmed.len() - 1].trim_end();
-    // An empty map is safe; a populated one is only safe to append to when the
-    // previous entry is comma-terminated.
-    if !body.trim().is_empty() && !body.ends_with(',') {
-        return false;
-    }
-
-    let next = format!("{{\n{}{ENTRY}}}\n", if body.trim().is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", body.trim_start_matches('\n'))
-    });
-
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    std::fs::create_dir_all(parent).is_ok() && std::fs::write(&path, next).is_ok()
-}
-
 /// Surface size for the bottom-anchored floating modes.
 fn floating_surface(mode: Mode, scale: f32, show_picker: bool, hidden: bool) -> (u32, u32) {
     let su = |v: f32| (v * scale).round().max(1.0) as u32;
@@ -223,13 +161,8 @@ enum Mode {
     Countdown,
 }
 
-/// A granted portal stream on its way to a recording, parked here while the
-/// countdown runs.
-///
-/// `PortalStream` owns a file descriptor and live D-Bus objects, so it is
-/// neither `Clone` nor `Debug` — but iced messages must be both. The `Arc` and
-/// the `take` are exactly that impedance mismatch, and nothing more: only one
-/// consumer ever gets the stream.
+/// A granted stream parked while the countdown runs. `PortalStream` is neither
+/// `Clone` nor `Debug` but iced messages must be both — hence the `Arc`.
 #[derive(Clone)]
 struct PendingStream(Arc<Mutex<Option<PortalStream>>>);
 
@@ -249,12 +182,8 @@ impl std::fmt::Debug for PendingStream {
     }
 }
 
-/// One option in a settings select.
-///
-/// The index is part of the identity, so two devices that happen to render the
-/// same truncated label are still distinct choices. Matching purely on the
-/// displayed string silently selected the first of any two identically
-/// labelled devices.
+/// The index is part of the identity: matching on the displayed string alone
+/// silently selected the first of two identically-labelled devices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MenuOption {
     index: usize,
@@ -267,8 +196,7 @@ impl std::fmt::Display for MenuOption {
     }
 }
 
-/// Keep a verbose device name from stretching the settings panel — the
-/// select's width follows its widest option.
+/// The select's width follows its widest option.
 fn truncate_label(label: &str) -> String {
     if label.chars().count() > 20 {
         label.chars().take(19).collect::<String>() + "…"
@@ -305,9 +233,8 @@ struct Recording {
     /// ignored — an impatient double-click must never force-abort (and
     /// destroy) a recording that is finalizing normally.
     stop_requested_at: Option<Instant>,
-    /// A force-stop has been sent and the pipeline has not confirmed yet.
-    /// The UI stays hidden while this is true — revealing it the moment the
-    /// abort was *requested* is what put the dock into the finished video.
+    /// Revealing the UI the moment an abort is *requested*, rather than when
+    /// the pipeline confirms, is what put the dock into finished videos.
     aborting: bool,
     generation: u64,
     /// Feeds (seconds, paused) to the panel indicator.
@@ -711,13 +638,9 @@ fn record_signals() -> impl futures_util::Stream<Item = Message> {
     })
 }
 
-/// SIGTERM → quit, finalizing any recording first.
-///
-/// Without a handler the default action kills the process outright, so a
-/// logout, a shutdown or a plain `kill` during a recording leaves an mp4 with
-/// no header — and skips the cleanup that would otherwise delete the corpse.
-/// Fixing the Quit button alone was not enough; this is the same bug arriving
-/// down a different path.
+/// SIGTERM → quit, finalizing first. Without a handler the default action
+/// kills us outright, so logout or shutdown mid-recording leaves a headerless
+/// mp4 — the same bug as the Quit button, down a different path.
 fn term_signals() -> impl futures_util::Stream<Item = Message> {
     signal_messages(tokio::signal::unix::SignalKind::terminate(), || {
         Message::Quit
@@ -731,12 +654,8 @@ fn interrupt_signals() -> impl futures_util::Stream<Item = Message> {
     })
 }
 
-/// Ask the portal for a stream, then start the countdown.
-///
-/// The permission dialog belongs here, before the countdown, rather than
-/// inside `record()`: `Screencast::start` is what puts it on screen, and on a
-/// first run it used to appear while the recording was nominally running —
-/// which meant it was captured in the video.
+/// The permission dialog belongs here, before the countdown — it used to
+/// appear while the recording was already running, and land in the video.
 fn request_recording(app: &mut App) -> Task<Message> {
     if app.recording.is_some() || app.pending_stream.is_some() {
         return Task::none();
@@ -763,11 +682,8 @@ fn begin_countdown(app: &mut App) -> Task<Message> {
     morph_soft(app)
 }
 
-/// Hand a grant we are not going to use back to the compositor.
-///
-/// Dropping it is not enough: ashpd's `Session` has no `Drop` impl and its
-/// D-Bus connection is process-wide, so an unclosed session keeps the
-/// compositor capturing the screen until the app exits.
+/// Dropping is not enough: ashpd's `Session` has no `Drop` impl, so an
+/// unclosed session keeps the compositor capturing until the app exits.
 fn discard_pending(app: &mut App) -> Task<Message> {
     let Some(pending) = app.pending_stream.take() else {
         return Task::none();
@@ -898,15 +814,9 @@ fn request_stop(app: &mut App) -> Task<Message> {
         // destroying the recording over it would lose real footage.
         Task::none()
     } else {
-        // Genuinely stuck. Kill the pipeline outright — otherwise it keeps
-        // capturing for up to the EOS timeout.
-        //
-        // The recording is deliberately NOT cleared here. `recorder_hidden()`
-        // is false as soon as it is, so the next frame would draw the dock —
-        // while the pipeline is still alive, because the abort has to travel
-        // through a channel first. That is exactly how the dock ended up in
-        // finished videos. `Message::Finished` clears it once the pipeline is
-        // confirmed dead; `ForceReveal` is only a safety net.
+        // Deliberately does NOT clear `recording`: `recorder_hidden()` would
+        // go false and the next frame would draw the dock while the pipeline
+        // is still alive. `Finished` clears it once the pipeline is dead.
         recording.aborting = true;
         let _ = recording.control.send(Control::Abort);
         app.status = String::from("Force-stopping…");
@@ -958,8 +868,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::PortalReady(generation, result) => {
-            // A grant for an abandoned attempt must be handed straight back,
-            // or the compositor keeps capturing for it.
+            // Hand an abandoned grant straight back, or capture continues.
             if generation != app.generation || app.recording.is_some() {
                 if let Ok(pending) = result {
                     app.pending_stream = Some(pending);
@@ -1101,9 +1010,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.quitting {
                 return quit_now(app);
             }
-            // Exiting mid-recording used to skip EOS, so mp4mux never wrote
-            // its header and the file was left unplayable. Finish saving
-            // first; the timer is a bound on how long that can take.
+            // Exiting mid-recording skips EOS, leaving no mp4 header.
             if app.recording.is_some() {
                 app.quitting = true;
                 app.status = String::from("Saving before quit…");
@@ -1160,11 +1067,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::DragStart => {
             // Panels close so the drag carries just the bar.
             //
-            // The compositor briefly presents the surface's LAST buffer at
-            // the NEW geometry when a layer surface resizes — if that buffer
-            // shows the bar, the bar flashes at a screen corner. So every
-            // drag resize is two-phase: render a fully transparent frame
-            // first, then resize. A stale transparent buffer is invisible.
+            // Two-phase like every other resize: transparent frame, then
+            // resize, so the stale buffer the compositor flashes is invisible.
             app.show_picker = false;
             if app.mode == Mode::Settings {
                 app.mode = Mode::Dock;
@@ -1263,9 +1167,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         tasks.push(Task::perform(notify_saved(path), |_| Message::Noop));
                     }
                     Err(e) => {
-                        // The dash shows a short friendly line; the real error
-                        // is the only thing that makes a failure diagnosable,
-                        // so it goes to stderr too.
+                        // The dash only has room for a short friendly line.
                         eprintln!("cosmic-recorder: recording failed: {e}");
                         app.status = friendly_error(&e);
                     }
@@ -1303,10 +1205,8 @@ fn on_event(app: &mut App, ev: Event) -> Task<Message> {
     match ev {
         Event::Window(iced::window::Event::Resized(size)) => {
             let size = (size.width as u32, size.height as u32);
-            // Only a genuinely output-sized resize counts as fullscreen —
-            // a late resize from an earlier small morph must never be
-            // mistaken for it (that would clobber the stored screen size
-            // and wreck every position computed afterwards).
+            // A late resize from an earlier small morph must not be mistaken
+            // for fullscreen: it would clobber the stored screen size.
             let fullscreen = size.0 as f32 >= app.screen.0 as f32 * 0.7
                 && size.1 as f32 >= app.screen.1 as f32 * 0.7;
             // A resize landing means any two-phase morph is complete.
@@ -1583,19 +1483,16 @@ fn end_drag(app: &mut App) -> Task<Message> {
     settle_tasks(app)
 }
 
-/// Blank frame first, then the settle morph (with a done-fallback in case
-/// the morph produces no resize event, e.g. cancelling before fullscreen).
+/// Blank frame first, then the settle morph.
 fn settle_tasks(_app: &App) -> Task<Message> {
     Task::perform(tokio::time::sleep(Duration::from_millis(35)), |_| {
         Message::DragSettleMorph
     })
 }
 
-/// Every surface resize makes the compositor flash the previous buffer at
-/// the new geometry for a frame — the dock visibly shakes. So mode changes
-/// re-anchor in two phases: commit a fully transparent frame, then resize;
-/// the stale buffer that gets flashed is empty air. `Resized` (or a
-/// fallback timer) brings the content back.
+/// A resize makes the compositor flash the previous buffer at the new
+/// geometry. So: commit a transparent frame, then resize, so the flashed
+/// buffer is empty air. See docs/known-issues.md #2.
 fn morph_soft(app: &mut App) -> Task<Message> {
     app.morph_blank = true;
     Task::perform(tokio::time::sleep(Duration::from_millis(35)), |_| {
@@ -1663,8 +1560,7 @@ fn view(app: &App) -> Element<'_, Message> {
     }
 }
 
-/// Panel-opening animation: the panel grows out of the dock's edge, clipped,
-/// with a cubic ease-out. Once done it renders unwrapped (content-sized).
+/// The panel grows out of the dock's edge, clipped, with a cubic ease-out.
 fn reveal<'a>(app: &App, panel: Element<'a, Message>, full_height: f32) -> Element<'a, Message> {
     let Some(started) = app.panel_anim else {
         return panel;
@@ -1706,8 +1602,7 @@ fn stack_items<'a>(app: &App, items: Vec<Element<'a, Message>>) -> Element<'a, M
         .into()
 }
 
-/// The bar rendered at the cursor inside the fullscreen drag surface:
-/// movement is pure re-rendering, no compositor round-trips.
+/// The bar drawn at the cursor inside the fullscreen drag surface.
 fn drag_overlay(app: &App) -> Element<'_, Message> {
     let base = floating_surface(app.mode, app.scale, false, false);
     let (w, h) = (base.0 as f32, base.1 as f32);
@@ -1935,9 +1830,8 @@ fn compact_pill(app: &App) -> Element<'_, Message> {
         .into()
 }
 
-/// The centered 3-2-1 card. Recording (and the timer) only start after it,
-/// so the countdown never appears in the video. Each number lands with a
-/// quick shrink-into-place pop; the card itself is thin glass.
+/// The centered 3-2-1 card; recording starts after it, so it never appears
+/// in the video.
 fn countdown_card(app: &App) -> Element<'_, Message> {
     let s = |v: f32| app.s(v);
     let pop = (app.countdown_tick_at.elapsed().as_secs_f32() / 0.3).min(1.0);
@@ -2092,9 +1986,8 @@ fn region_overlay(app: &App) -> Element<'_, Message> {
         .into()
 }
 
-/// The kept selection: everything but the region is veiled, the region stays
-/// outlined, and a badge offers record / redraw / cancel — under the region
-/// when there is room, dead center otherwise so it can never be off-screen.
+/// Everything but the region is veiled; the badge sits under the region when
+/// there is room, centered otherwise so it is never off-screen.
 fn region_ready_overlay(app: &App) -> Element<'_, Message> {
     let s = |v: f32| app.s(v);
     let Some((region, _)) = app.region else {

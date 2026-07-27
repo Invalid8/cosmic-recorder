@@ -1,20 +1,9 @@
 //! Recording engine: portal negotiation + GStreamer pipeline.
 //!
-//! A recording is two phases, and they are deliberately separate:
-//!
-//! * [`open_portal_stream`] negotiates with xdg-desktop-portal. This is the
-//!   step that can show COSMIC's "Share your screen?" dialog, so callers do it
-//!   *before* any countdown — otherwise the dialog appears on screen while the
-//!   recording is nominally running, and lands in the video.
-//! * [`record`] takes the granted [`PortalStream`] and runs the pipeline to
-//!   completion. `started` fires once frames are flowing; dropping a value into
-//!   `stop` triggers a clean EOS finalize (mp4mux only writes its header on
-//!   EOS, so skipping it leaves an unplayable file).
-//!
-//! The pipeline is built element by element rather than from a `gst-launch`
-//! string. That is not a style choice: the launch parser tokenises on
-//! whitespace, so a save folder containing a space ("~/My Videos") produced a
-//! syntax error and no recording at all.
+//! Two phases on purpose: [`open_portal_stream`] can show COSMIC's permission
+//! dialog, so callers do it *before* any countdown; [`record`] then runs the
+//! pipeline. Built element by element, not via `gst::parse::launch` — that
+//! parser splits on whitespace, so a save folder with a space in it failed.
 
 use std::fs;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -73,16 +62,10 @@ impl Region {
         }
     }
 
-    /// Crop values (left, right, top, bottom) that cut a `stream_w`×`stream_h`
-    /// frame down to this region, clamped to the frame and rounded so the
-    /// result has even dimensions (required by H.264 encoders).
-    ///
-    /// Rounding only ever *shrinks* the kept area, which is what lets the
-    /// on-screen region border sit just outside the rectangle and be
-    /// guaranteed not to appear in the video.
+    /// Crop insets (left, right, top, bottom), clamped and rounded even for
+    /// H.264. Rounding only shrinks, so the on-screen border stays out of shot.
     fn crop_values(&self, stream_w: u32, stream_h: u32) -> (u32, u32, u32, u32) {
-        // A frame too small to hold an even 2×2 block cannot be cropped at
-        // all; clamping below would panic on min > max.
+        // clamp() below panics on min > max.
         if stream_w < 2 || stream_h < 2 {
             return (0, 0, 0, 0);
         }
@@ -136,15 +119,8 @@ pub struct AudioDevice {
     pub is_default: bool,
 }
 
-/// Capture devices, from GStreamer's device registry.
-///
-/// `monitors` picks sink monitors (system audio) over real inputs (mics).
-///
-/// This used to shell out to `pactl` and parse its JSON. GStreamer — already
-/// linked, since it is what plays the devices back — exposes the same data:
-/// `node.name` is byte-identical to the pulse device string, `display_name`
-/// is the same description sound settings shows, and `is-default` replaces
-/// `pactl get-default-source` / `get-default-sink`.
+/// Capture devices from GStreamer's registry; `monitors` picks sink monitors
+/// (system audio) over mics. `node.name` is exactly the pulse device string.
 pub fn list_devices(monitors: bool) -> Vec<AudioDevice> {
     if gst::init().is_err() {
         return Vec::new();
@@ -234,9 +210,7 @@ fn token_path() -> PathBuf {
         .join("restore-token")
 }
 
-/// Where this recording will be written. Creates the directory if the
-/// configured one has been moved or deleted since it was chosen — otherwise
-/// `filesink` fails at `Playing` with an opaque error.
+/// Creates the directory too: otherwise filesink fails opaquely at Playing.
 fn output_path(save_dir: Option<&PathBuf>) -> Result<PathBuf> {
     let dir = save_dir
         .cloned()
@@ -254,46 +228,30 @@ fn output_path(save_dir: Option<&PathBuf>) -> Result<PathBuf> {
 
 // ── encoders ─────────────────────────────────────────────────────────────
 
-/// How long to wait for the first frame before calling the capture broken.
-///
-/// Generous: the first frame can legitimately take a moment while the
-/// compositor sets the stream up, and on a completely idle screen `videorate`
-/// needs a second frame before it starts emitting.
+/// Generous: videorate needs a second frame before it emits the first.
 const NO_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// Below this, the output cannot contain a playable recording. A valid mp4
-/// needs its `ftyp`/`moov`/`mdat` boxes plus at least one encoded frame, which
-/// is comfortably over a kilobyte even for a fraction of a second.
+/// Smaller than any real mp4 (ftyp + moov + mdat + a frame).
 const MIN_USABLE_OUTPUT: u64 = 1024;
 
-/// Frames per second written to the file.
-///
-/// The capture side is variable — the compositor sends a frame only when the
-/// screen changes — so this is the rate `videorate` normalises to, by
-/// duplicating or dropping frames. 30 is the screen-recording norm and is what
-/// the encoders' `key-int-max=120` (a keyframe every ~4 s) already assumes.
+/// What videorate normalises the variable capture rate to. Also what
+/// `key-int-max=120` assumes (a keyframe every ~4 s).
 const FRAMERATE: u32 = 30;
 
 /// Candidate H.264 encoders in preference order, hardware first.
 const VIDEO_ENCODERS: &[&str] = &["vah264lpenc", "vah264enc", "x264enc", "openh264enc"];
 const AUDIO_ENCODERS: &[&str] = &["fdkaacenc", "avenc_aac", "voaacenc"];
 
-/// Set a property from its string form, skipping it if this encoder does not
-/// have it. Encoders disagree about which knobs exist and about their exact
-/// GObject types (enum vs. flags vs. uint), and `set_property_from_str` parses
-/// all of them — so one spelling works everywhere and an unknown property
-/// degrades to "leave it at the default" instead of aborting the recording.
+/// Encoders disagree on which properties exist and their GObject types;
+/// string form parses them all, and an absent one is skipped.
 fn set_arg(element: &gst::Element, name: &str, value: &str) {
     if element.has_property(name, None) {
         element.set_property_from_str(name, value);
     }
 }
 
-/// The first encoder present in the GStreamer registry, configured for *live*
-/// capture. Defaults are tuned for file transcoding and misbehave here: plain
-/// `x264enc` buffers whole seconds of lookahead (stalling the pipeline), and
-/// `openh264enc` defaults to 128 kbit/s video. A stalled or starved branch
-/// backs up into the sources and audibly crackles the audio.
+/// First encoder in the registry, tuned for *live* capture — the defaults are
+/// for transcoding and stall or starve the pipeline, which crackles the audio.
 fn video_encoder(bitrate_kbps: u32) -> Result<gst::Element> {
     for name in VIDEO_ENCODERS {
         let Ok(encoder) = gst::ElementFactory::make(name).build() else {
@@ -338,10 +296,7 @@ fn audio_encoder() -> Result<gst::Element> {
     )
 }
 
-/// Video bitrate for an output of this size, in kbit/s.
-///
-/// A flat 8 Mbit/s is about right for 1080p, thin for 4K and wasteful for
-/// 720p, so scale with pixel count around that anchor and clamp the ends.
+/// kbit/s, scaled around 8 Mbit/s at 1080p and clamped at both ends.
 fn bitrate_for(width: u32, height: u32) -> u32 {
     const ANCHOR_PIXELS: f64 = 1920.0 * 1080.0;
     const ANCHOR_KBPS: f64 = 8000.0;
@@ -349,7 +304,7 @@ fn bitrate_for(width: u32, height: u32) -> u32 {
     ((pixels / ANCHOR_PIXELS).sqrt() * ANCHOR_KBPS).round().clamp(2000.0, 40000.0) as u32
 }
 
-/// Which encoders and plugins this machine actually has. Used by `--check`.
+/// Used by `--check`.
 pub fn registry_report() -> String {
     let _ = gst::init();
     let present = |name: &str| {
@@ -388,15 +343,11 @@ pub fn registry_report() -> String {
 /// The size of the stream the portal granted, in pixels.
 pub type StreamSize = (u32, u32);
 
-/// A granted screencast: the PipeWire stream, plus the portal objects that
-/// must stay alive for as long as it is being read.
+/// A granted screencast, holding the portal objects alive.
 ///
-/// Keeping these alive is not optional. `ashpd::desktop::Session` has no
-/// `Drop` impl and ashpd caches its D-Bus connection in a process-wide
-/// `OnceLock`, so dropping the handles closes nothing — the compositor keeps
-/// the session and its PipeWire stream running until the process exits. The
-/// previous code dropped both immediately and leaked one live capture per
-/// recording. [`PortalStream::close`] is the counterpart.
+/// Not optional: `Session` has no `Drop` impl and ashpd's D-Bus connection is
+/// a process-wide `OnceLock`, so dropping these closes nothing and the
+/// compositor keeps capturing. [`PortalStream::close`] is the counterpart.
 pub struct PortalStream {
     pub node_id: u32,
     pub size: StreamSize,
@@ -409,10 +360,8 @@ pub struct PortalStream {
 }
 
 impl PortalStream {
-    /// End the screencast session. Best-effort: the recording is already over
-    /// by the time this runs, and a failure here only means the compositor
-    /// cleans up when we exit instead of now — but it is worth saying so,
-    /// because silently leaking sessions is exactly the bug this replaced.
+    /// Best-effort, but noisy on failure: silently leaking sessions is the bug
+    /// this replaced.
     pub async fn close(self) {
         if let Err(e) = self.session.close().await {
             eprintln!("cosmic-recorder: could not close the screencast session: {e}");
@@ -422,11 +371,8 @@ impl PortalStream {
     }
 }
 
-/// Ask the portal for a monitor stream, reusing the saved restore token so the
-/// permission dialog only ever shows once.
-///
-/// **This is the call that can put a dialog on screen.** Do it before any
-/// countdown, not inside the recording.
+/// Reuses the saved restore token so the dialog shows once. **This is the call
+/// that can put a dialog on screen** — do it before any countdown.
 pub async fn open_portal_stream() -> Result<PortalStream> {
     let restore_token = fs::read_to_string(token_path()).ok();
 
@@ -474,8 +420,7 @@ pub async fn open_portal_stream() -> Result<PortalStream> {
 
 // ── pipeline ─────────────────────────────────────────────────────────────
 
-/// Pause offset in nanoseconds, shared between the control handler (which
-/// accumulates it) and the pad probes (which subtract it).
+/// Nanoseconds, accumulated on resume and subtracted by the pad probes.
 type PauseOffset = Arc<AtomicU64>;
 
 /// The live pipeline plus the handles needed to steer it mid-recording.
@@ -489,13 +434,8 @@ struct Recording {
     pause_offset: PauseOffset,
     /// When the current pause began, in pipeline running time.
     paused_since: Option<gst::ClockTime>,
-    /// Video frames that have reached the encoder.
-    ///
-    /// The compositor can grant a stream and then never send a frame — and
-    /// when that happens nothing errors: `mp4mux` simply receives EOS on a
-    /// video pad that never got caps, writes an empty file, and the recording
-    /// reports success. Counting frames is what turns that silent 0-byte
-    /// "Saved" into a real failure.
+    /// The compositor can grant a stream and never send a frame; nothing
+    /// errors, mp4mux just writes an empty file. This catches that.
     frames: Arc<AtomicU64>,
 }
 
@@ -505,13 +445,9 @@ fn make(factory: &str) -> Result<gst::Element> {
     })
 }
 
-/// A queue sized for a live branch.
-///
-/// A muxer waits for whichever branch is behind, which back-pressures the
-/// other branch's *source*. Sources are live and can't wait: pulsesrc
-/// overruns its ring buffer and drops samples (audible crackle), and
-/// pipewiresrc drops frames. These queues give the branches room to absorb
-/// encoder hiccups instead.
+/// The muxer waits for the slowest branch, which back-pressures the other
+/// branch's source. Live sources can't wait — pulsesrc crackles, pipewiresrc
+/// drops frames — so each branch needs slack.
 fn queue(buffers: u32, time_ns: u64) -> Result<gst::Element> {
     let queue = make("queue")?;
     queue.set_property("max-size-buffers", buffers);
@@ -520,17 +456,11 @@ fn queue(buffers: u32, time_ns: u64) -> Result<gst::Element> {
     Ok(queue)
 }
 
-/// Insert a valve, and a probe on its output that shifts timestamps back by
-/// the accumulated pause duration.
+/// A valve plus a probe that shifts timestamps back by the accumulated pause.
 ///
-/// This is what makes pause correct on a *live* pipeline. Setting the whole
-/// pipeline to `Paused` — the obvious approach, and what this used to do —
-/// does not stop live sources producing, and leaves the clock running, so the
-/// muxer ends up with a hole the size of the pause: a frozen frame and audio
-/// displaced by the same amount. Dropping buffers and closing the timeline up
-/// afterwards gives a file with no gap at all.
-/// `counter`, when given, is incremented per buffer — used to notice a stream
-/// that is granted but never delivers frames.
+/// `set_state(Paused)` does not work on a *live* pipeline: sources keep
+/// producing and the clock keeps running, so the file gets a hole the size of
+/// the pause. Dropping buffers and closing the timeline up avoids that.
 fn valve_with_offset(offset: &PauseOffset, counter: Option<Arc<AtomicU64>>) -> Result<gst::Element> {
     let valve = make("valve")?;
     valve.set_property("drop", false);
@@ -569,11 +499,7 @@ fn link(elements: &[&gst::Element]) -> Result<()> {
     Ok(())
 }
 
-/// Link `tail` into a request pad of `mux`.
-///
-/// `template` must be the right one for the stream: mp4mux offers both
-/// `video_%u` and `audio_%u`, and it will happily hand out a video pad for an
-/// audio stream if asked.
+/// `template` matters: mp4mux will hand out a video pad for an audio stream.
 fn link_to_mux(tail: &gst::Element, mux: &gst::Element, template: &str) -> Result<()> {
     let src = tail.static_pad("src").context("no src pad to mux")?;
     let sink = mux
@@ -600,19 +526,10 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
     // Raw 1080p is ~8 MB a frame, so cap the video queue by buffer count.
     let src_queue = queue(5, 0)?;
 
-    // Force a constant framerate. This is not a quality tweak — without it a
-    // recording is *shorter than the time it ran for*.
-    //
-    // The compositor only sends a frame when something on screen changes, so
-    // an idle desktop produces far fewer than the negotiated rate. Those
-    // buffers still come out evenly spaced at the caps framerate, so idle time
-    // is silently compressed out of the timeline: measured here, 60 s of
-    // recording a mostly-static screen yielded a 25.8 s file.
-    //
-    // `videorate` fixes it by duplicating the last frame to fill the gaps (and
-    // dropping surplus frames when the screen is busy), so one second of
-    // wall time is always one second of video. Duplicated frames cost almost
-    // nothing: H.264 encodes them as near-empty P-frames.
+    // Not a quality tweak: without this a recording is *shorter than the time
+    // it ran for*. The compositor only sends frames on change, but they arrive
+    // evenly spaced at the caps rate, so idle time gets compressed out — 60 s
+    // measured as 25.8 s. videorate duplicates to fill the gaps.
     let rate = make("videorate")?;
     let rate_caps = make("capsfilter")?;
     rate_caps.set_property(
@@ -629,12 +546,8 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
 
     let mut sized = stream.size;
     if let Some(region) = config.region {
-        // Region coordinates and stream pixels both start at the granted
-        // output's top-left, so no offset is needed — as long as they are the
-        // *same* output. A non-zero origin means the compositor granted a
-        // secondary output, which is the case the region overlay cannot
-        // currently account for. Say so rather than silently cropping the
-        // wrong pixels. See docs/known-issues.md issue 1.
+        // Both start at the granted output's top-left, so no offset is needed
+        // — provided it is the *same* output. See docs/known-issues.md #1.
         if stream.position != (0, 0) {
             eprintln!(
                 "cosmic-recorder: recording a region of an output at {:?}; if the selection was \
@@ -820,11 +733,7 @@ fn audio_source(device: &str) -> Result<Vec<gst::Element>> {
 
 // ── running ──────────────────────────────────────────────────────────────
 
-/// Run one recording to completion against an already-granted portal stream.
-///
-/// Sends the output path on `started` once the pipeline is playing; finalizes
-/// and returns that path when `stop` fires (or its sender is dropped).
-/// Mid-recording commands arrive on `control`.
+/// Sends the path on `started` once playing; finalizes when `stop` fires.
 pub async fn record(
     config: Config,
     stream: PortalStream,
@@ -866,10 +775,8 @@ pub async fn record(
         return Err(e);
     }
 
-    // EOS completing is not proof of a usable file. `mp4mux` buffers the whole
-    // recording and writes at EOS, so if a branch never produced data it emits
-    // an empty file and reports success. Never hand back a file that cannot
-    // play — a truthful error beats a "Saved" that lies.
+    // EOS completing is not proof of a usable file: mp4mux writes an empty one
+    // if a branch never produced data.
     let written = fs::metadata(&recording.output).map(|m| m.len()).unwrap_or(0);
     if written < MIN_USABLE_OUTPUT {
         let _ = fs::remove_file(&recording.output);
@@ -918,10 +825,8 @@ fn apply_control(recording: &mut Recording, command: Control) {
     }
 }
 
-/// Wait for a stop request while watching the bus, so a mid-recording failure
-/// (encoder error, audio device vanishing) surfaces immediately instead of
-/// silently producing a broken file. On stop, finalize via EOS — mp4mux only
-/// writes the file header on EOS; skip it and the file is dead.
+/// Watches the bus so a mid-recording failure surfaces instead of silently
+/// producing a broken file. Finalizes via EOS — mp4mux needs it for the header.
 async fn run_until_stopped(
     recording: &mut Recording,
     mut stop: oneshot::Receiver<()>,
@@ -936,10 +841,8 @@ async fn run_until_stopped(
     let bus = recording.pipeline.bus().expect("pipeline has no bus");
     let mut messages = bus.stream_filtered(&[gst::MessageType::Error, gst::MessageType::Eos]);
 
-    // The compositor can accept the session and then send nothing at all.
-    // GStreamer does not treat that as an error — the muxer simply waits — so
-    // without this check the user records for a minute, we report "Saved", and
-    // the file is zero bytes. Fail early and say what to do about it.
+    // GStreamer never errors on a stream that delivers nothing; the muxer just
+    // waits, and we would report "Saved" for a zero-byte file.
     let frame_deadline = tokio::time::sleep(NO_FRAME_TIMEOUT);
     tokio::pin!(frame_deadline);
     let mut frames_checked = false;

@@ -5,6 +5,7 @@ mod icons;
 mod outputs;
 mod overlay;
 mod recorder;
+mod shortcut;
 mod theme;
 mod tray;
 
@@ -36,6 +37,8 @@ OPTIONS (with --cli):
 
 OTHER:
   --check                    report which encoders and devices are available
+  --remove-shortcut          remove the Super+Shift+S stop shortcut this app
+                             adds to COSMIC's custom shortcuts
   -V, --version              print the version
   -h, --help                 show this help";
 
@@ -98,6 +101,19 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--check") {
         print!("cosmic-recorder {VERSION}\n\n{}", recorder::registry_report());
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--remove-shortcut") {
+        return match shortcut::remove() {
+            Ok(true) => {
+                println!("removed the Super+Shift+S stop shortcut");
+                Ok(())
+            }
+            Ok(false) => {
+                println!("no Super+Shift+S stop shortcut was set");
+                Ok(())
+            }
+            Err(e) => bail!("{e}"),
+        };
     }
 
     // Internal: the click-through region border drawn during a recording.

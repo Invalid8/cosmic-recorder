@@ -69,7 +69,7 @@ leak in `tray.rs`, where the spawned `kill` was never reaped.
 |---|---|---|
 | `~/.config/cosmic/com.system76.CosmicTheme.*/v*/accent` | read | Absent on non-COSMIC systems; falls back to the built-in accent. Fine. |
 | `~/.config/cosmic/com.system76.CosmicTheme.Mode/v1/is_dark` | read | Same. |
-| `~/.config/cosmic/…Shortcuts/v1/custom` | **write** | Editing another application's config by string splicing. See [known-issues.md](known-issues.md) issue 5. |
+| `~/.config/cosmic/…Shortcuts/v1/custom` | **write** | Adds/removes the Super+Shift+S entry. Parsed structurally and re-emitted byte-identically; refuses anything it cannot split with certainty. `--remove-shortcut` undoes it. |
 
 ---
 

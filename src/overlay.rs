@@ -1,8 +1,6 @@
-//! `--overlay X,Y,WxH`: a fullscreen, click-through layer surface that draws
-//! only the recorded region's border while a region recording runs. It is a
-//! separate process because input transparency (`events_transparent`) can
-//! only be set when the surface is created, and the main app's surface needs
-//! input. The recorder spawns it on start and kills it on stop.
+//! `--overlay X,Y,WxH`: a fullscreen click-through surface drawing the
+//! recorded region's border. A separate process because `events_transparent`
+//! is creation-time only and the main surface needs input.
 
 use anyhow::Result;
 use iced::widget::{Space, column, container, row};
@@ -25,12 +23,8 @@ struct Overlay {
     region: Region,
 }
 
-/// Exit if the recorder that spawned us goes away.
-///
-/// The overlay is click-through and has no controls, so an orphaned one draws
-/// a red rectangle on the screen that the user cannot dismiss. `PDEATHSIG`
-/// covers a crash; the poll covers the cases it does not (it is delivered on
-/// the death of the spawning *thread*, not the process).
+/// An orphan draws an undismissable rectangle. PDEATHSIG covers a crash; the
+/// poll covers what it misses (it fires on the spawning *thread*'s death).
 fn exit_with_parent() {
     // SAFETY: prctl(PR_SET_PDEATHSIG) only arranges a signal for this process.
     unsafe {
