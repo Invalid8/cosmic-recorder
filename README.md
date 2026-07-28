@@ -10,6 +10,21 @@ permission, PipeWire delivers the frames, and GStreamer encodes them — with
 hardware (VA-API) H.264 when your machine has it, so recording barely touches
 the CPU.
 
+![Starting a recording from the panel applet, selecting a region, and the compact pill with its live timer](https://github.com/Invalid8/cosmic-recorder/releases/download/v0.2.0/demo-record.gif)
+
+*Start from the panel applet, drag out a region, record — the pill keeps the
+elapsed time on screen while the border shows exactly what is being captured.*
+
+![The settings panel: audio devices, sound mix, quality, save folder, and the 3-2-1 countdown](https://github.com/Invalid8/cosmic-recorder/releases/download/v0.2.0/demo-settings.gif)
+
+*Settings: pick your microphone and desktop audio, mix them, cap the
+resolution, choose where files land. Recording starts behind a countdown, so it
+is never in the video.*
+
+<sub>Demos are hosted as [release assets](https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.2.0)
+rather than committed, to keep the repository small. Crisper `.mp4` versions of
+both are attached there too.</sub>
+
 ```bash
 cargo build --release
 ./target/release/cosmic-recorder
