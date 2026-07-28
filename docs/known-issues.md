@@ -39,23 +39,53 @@ only the unit tests exercise the multi-display paths.
 
 ### 2. Surface morphing is a stack of timing workarounds
 
-Five hard-coded `sleep`s (35/160/250/300/500 ms) and three fallback timers
-exist to hide the compositor presenting a stale buffer at new geometry during a
-resize. Seven boolean fields on `App` encode the resulting state machine.
+Five hard-coded `sleep`s (35/160/250/300/500 ms) and three fallback timers hide
+the compositor presenting a stale buffer at new geometry during a resize. Seven
+boolean fields on `App` encode the resulting state machine.
 
-It works, but it is the most fragile part of the codebase, and it exists only
-because **one surface is reshaped into five modes**.
+**Reported symptom:** the dock flashes when a panel is *closed*, and when it is
+dragged by the grip. Closing is the worse of the two, and the cause is
+structural — the single surface must shrink from the panel's height (600 design
+px) back to the bar's (78), and the compositor shows the old buffer at the new
+geometry while it does.
 
-**Fix:** one surface per mode, via the `daemon` build pattern and
-`LayerShellCustomAction::NewLayerShell`. A newly created surface has no previous
-buffer to flash, which removes the resize problem entirely — along with
-`morph_blank`, `drag_settling`, `panel_anim_pending`, `MorphNow`,
-`MorphBlankClear`, `DragMorphNow`, `DragSettleMorph`, `DragSettleDone`,
-`DragLiveCheck` and all five sleeps.
+**Why a separate panel surface is the fix:** with the panel on its own surface,
+the bar never resizes to make room. Opening creates a second surface above it;
+closing destroys only that one. The bar stays continuously mapped, so there is
+nothing to flash.
 
-Not attempted because it is invasive and the payoff is invisible when it works.
-Recorded as the known correct direction, not as a nice-to-have. See
-[libraries/iced-layershell.md](libraries/iced-layershell.md) §3.
+**API facts established (the non-obvious part):**
+
+- Extra surfaces are **only** available in multi-window mode. In single-window
+  `application` mode the `to_layer_message` macro generates just the geometry
+  actions — `AnchorChange`, `SetInputRegion`, `AnchorSizeChange`, `LayerChange`,
+  `MarginChange`, `SizeChange`, `ExclusiveZoneChange`,
+  `KeyboardInteractivityChange`. There is **no** `NewPopUp`, `NewMenu` or
+  `NewLayerShell`. So a popup-based shortcut does not exist.
+- Multi-window mode is `#[to_layer_message(multi)]`, and every geometry action
+  gains a named `id` field: `Message::MarginChange { id, margin }`,
+  `Message::AnchorSizeChange { id, anchor, size }`, and so on. Every existing
+  call site changes.
+- The entry point becomes `iced_layershell::build_pattern::daemon`, whose
+  `view` is `Fn(&State, window::Id) -> Element` — per surface, so `view` must
+  dispatch on which surface it is drawing.
+- `boot()` returns `(State, Task<Message>)`, so the first surface is opened by
+  returning a `NewLayerShell` task; with `StartMode::Background` no surface
+  exists until then.
+- Surfaces are created with `Message::NewLayerShell { settings, id }` using
+  `NewLayerShellSettings` (size, layer, anchor, exclusive_zone, margin,
+  keyboard_interactivity, output_option, events_transparent, namespace) and
+  destroyed with `Message::RemoveWindow(id)`.
+
+**Scope:** the bar can keep morphing exactly as it does now, targeted at its own
+id — only panels need to move to a second surface. That is far smaller than
+converting every mode, and it addresses the reported symptom.
+
+**Not attempted.** Whether it actually looks better is a visual property that
+cannot be checked without a person watching: creating and destroying surfaces
+trades a stale buffer for a brief map/unmap gap, which may or may not read as an
+improvement. A previous surface-input change was shipped on exactly that kind of
+unverifiable assumption and had to be reverted.
 
 ### 3. The capture stream intermittently delivers no frames
 
