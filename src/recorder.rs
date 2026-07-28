@@ -723,6 +723,13 @@ fn audio_source(device: &str) -> Result<Vec<gst::Element>> {
     source.set_property("device", device);
     // 2 s of slack against scheduling jitter.
     source.set_property("buffer-time", 2_000_000i64);
+    // PipeWire's stream-restore module remembers volume and mute *per
+    // application name*. Toggling the mic chip off once made it remember
+    // "cosmic-recorder = muted", and every later recording then started muted
+    // — silently, including runs that never touch the mute control. Setting it
+    // explicitly each time overrides the remembered value.
+    source.set_property("mute", false);
+    source.set_property("volume", 1.0f64);
     Ok(vec![
         source,
         // Raw audio is cheap, so cap this one by time rather than count.
@@ -760,6 +767,20 @@ pub async fn record(
         let _ = recording.pipeline.set_state(gst::State::Null);
         stream.close().await;
         return Err(e);
+    }
+
+    // The pulse stream does not exist until PLAYING is reached, and
+    // stream-restore applies its remembered per-application mute at that
+    // moment — overriding anything set at construction. Re-assert it here, or
+    // one past use of the mic-mute chip silently mutes every later recording.
+    if let Some(mic) = recording.mic.clone() {
+        let pipeline = recording.pipeline.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = pipeline.state(gst::ClockTime::from_seconds(5));
+            mic.set_property("mute", false);
+        })
+        .await
+        .ok();
     }
     let _ = started.send(recording.output.clone());
 

@@ -66,6 +66,18 @@ external programs being installed.
   process is actually this program.
 - Every tray menu click leaked a zombie process, and every region recording
   could orphan a click-through overlay that no longer had a parent.
+- **The microphone recorded silence.** PipeWire's `stream-restore` module
+  remembers volume and mute *per application name*, so toggling the mic chip
+  off once made it remember "cosmic-recorder = muted" — and every later
+  recording then started muted, silently, including runs that never touch the
+  mute control. Nothing in the UI showed it, and changing the selected device
+  made no difference because the *stream* was muted, not the device. Mute is
+  now re-asserted once the pipeline reaches PLAYING, which is when
+  stream-restore applies its remembered value.
+- **The region border could appear in the recording.** The border box was
+  clamped to the screen, so a region within 7 px of a screen edge had the
+  border drawn *inside* the recorded rectangle. Each edge is now drawn
+  separately and only where there is room outside the region.
 - `crop_values` could panic on a degenerate stream size.
 - The save folder is created if it has been moved or deleted since it was
   chosen, instead of failing opaquely at pipeline start.

@@ -33,6 +33,7 @@ OPTIONS (with --cli):
   --audio <mic|system|both>    capture microphone, system audio, or a mix
   --region <X,Y,WxH>           record only that part of the screen
   --quality <native|1080|720>  cap the output resolution
+  --mic-device <NAME>          capture device name (see --check)
   --save-dir <PATH>            where to write (default: your Videos folder)
 
 OTHER:
@@ -188,6 +189,13 @@ fn parse_config(args: &[String]) -> Result<Config> {
             "--region" => {
                 let value = iter.next().unwrap_or_default();
                 config.region = Some(Region::parse(value)?);
+            }
+            "--mic-device" => {
+                let value = iter.next().unwrap_or_default();
+                if value.is_empty() {
+                    bail!("--mic-device needs a device name (see --check)");
+                }
+                config.mic_device = Some(value.to_owned());
             }
             "--save-dir" => {
                 let value = iter.next().unwrap_or_default();
