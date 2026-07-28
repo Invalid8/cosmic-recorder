@@ -191,6 +191,20 @@ docs/          — how the libraries are used, and what is known to be broken
 packaging/     — .deb build script
 ```
 
+## Recording a demo
+
+The GUI hides itself while recording, so it cannot film its own dock — but
+`--cli` is dispatched before the single-instance check, so a headless capture
+runs happily alongside a GUI session and films everything:
+
+```bash
+./packaging/record-demo.sh 40        # 40 s, full screen
+./packaging/record-demo.sh 40 gif    # also write a README-sized GIF
+```
+
+Set *Recorder in video* to **Visible** in settings first, or the pill will not
+be in the shot.
+
 ## Contributing
 
 Start with [docs/README.md](docs/README.md). It explains what each library does
