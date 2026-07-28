@@ -100,6 +100,13 @@ external programs being installed.
   different displays, whose coordinates do not agree. The recording now fails
   with a clear message rather than silently recording the wrong pixels.
 
+- **Devices plugged in after launch never appeared.** The capture-device list
+  was read once at startup, so a headset or USB microphone connected later was
+  missing from the dropdowns until the app was restarted. Opening settings now
+  re-enumerates, off the UI thread. A configured device that has since been
+  unplugged also falls back to the system default, rather than failing the next
+  recording on a device that is no longer there.
+
 ### Changed
 
 - **No more shelling out to other programs.** `pactl` (audio devices),

@@ -571,6 +571,8 @@ enum Message {
     PickFullScreen,
     PickRegion,
     MenuPicked(Menu, usize),
+    /// Re-enumerated capture devices (mics, outputs).
+    DevicesRefreshed(Vec<AudioDevice>, Vec<AudioDevice>),
     TrayStarted(zbus::Connection),
     RegionConfirm,
     RegionRedo,
@@ -1024,15 +1026,64 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SettingsToggle => {
-            app.mode = if app.mode == Mode::Settings {
-                Mode::Dock
-            } else {
+            let opening = app.mode != Mode::Settings;
+            app.mode = if opening {
                 app.panel_anim = Some(Instant::now());
                 app.panel_anim_pending = true;
                 Mode::Settings
+            } else {
+                Mode::Dock
             };
             app.show_picker = false;
-            morph_soft(app)
+            let mut tasks = vec![morph_soft(app)];
+            if opening {
+                // The list is otherwise whatever existed at launch, so a
+                // headset or USB mic plugged in since then never appears.
+                // Enumerating blocks, so keep it off the UI thread.
+                tasks.push(Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(|| {
+                            (recorder::list_devices(false), recorder::list_devices(true))
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    |(mics, outputs)| Message::DevicesRefreshed(mics, outputs),
+                ));
+            }
+            Task::batch(tasks)
+        }
+        Message::DevicesRefreshed(mics, outputs) => {
+            // An empty list means enumeration failed, not that the hardware
+            // vanished — keep what we had rather than wiping the menus.
+            if !mics.is_empty() {
+                app.mics = mics;
+            }
+            if !outputs.is_empty() {
+                app.outputs = outputs;
+            }
+            // A device that has been unplugged would still be named in the
+            // config, and pulsesrc fails on a device that is not there. Fall
+            // back to the system default instead.
+            let mut changed = false;
+            if let Some(name) = &app.config.mic_device
+                && !app.mics.is_empty()
+                && !app.mics.iter().any(|d| d.id == *name)
+            {
+                app.config.mic_device = None;
+                changed = true;
+            }
+            if let Some(name) = &app.config.system_device
+                && !app.outputs.is_empty()
+                && !app.outputs.iter().any(|d| d.id == *name)
+            {
+                app.config.system_device = None;
+                changed = true;
+            }
+            if changed {
+                app.config.save();
+            }
+            Task::none()
         }
         Message::PickerToggle => {
             app.show_picker = !app.show_picker;
