@@ -197,12 +197,53 @@ impl std::fmt::Display for MenuOption {
 }
 
 /// The select's width follows its widest option.
-fn truncate_label(label: &str) -> String {
-    if label.chars().count() > 20 {
-        label.chars().take(19).collect::<String>() + "…"
-    } else {
-        label.to_owned()
+const LABEL_LIMIT: usize = 20;
+
+/// Device names for the select, shortened so they stay *distinguishable*.
+///
+/// Hardware descriptions share long prefixes — both mics on this machine are
+/// "Cannon Point-LP High Definition Audio Controller …", differing only in the
+/// last two words. Truncating those to fit renders them identically, which
+/// makes the earpiece mic unpickable. So drop the leading words every name
+/// shares before truncating, keeping at least one word of each.
+fn device_labels(devices: &[AudioDevice]) -> Vec<String> {
+    let mut labels: Vec<Vec<&str>> = devices
+        .iter()
+        .map(|device| device.label.split_whitespace().collect())
+        .collect();
+
+    while labels.len() > 1
+        && labels.iter().all(|words| words.len() > 1)
+        && labels
+            .windows(2)
+            .all(|pair| pair[0].first() == pair[1].first())
+    {
+        for words in &mut labels {
+            words.remove(0);
+        }
     }
+
+    labels.into_iter().map(|words| elide(&words.join(" "))).collect()
+}
+
+/// Shorten by cutting the *middle*, not the tail.
+///
+/// Device names often differ only in their last word — "HDMI / DisplayPort 1
+/// Output" versus "… 2 Output" — so trimming the end is precisely the wrong
+/// place to cut. Keeping both ends keeps them apart.
+fn elide(label: &str) -> String {
+    let chars: Vec<char> = label.chars().collect();
+    if chars.len() <= LABEL_LIMIT {
+        return label.to_owned();
+    }
+    let keep = LABEL_LIMIT - 1;
+    let head = keep / 2;
+    let tail = keep - head;
+    chars[..head]
+        .iter()
+        .chain(std::iter::once(&'…'))
+        .chain(&chars[chars.len() - tail..])
+        .collect()
 }
 
 /// One settings select.
@@ -1375,10 +1416,10 @@ fn dir_label(path: &std::path::Path) -> String {
 fn menu_options(app: &App, menu: Menu) -> Vec<MenuOption> {
     let labels: Vec<String> = match menu {
         Menu::Mic => std::iter::once(String::from("Default mic"))
-            .chain(app.mics.iter().map(|d| truncate_label(&d.label)))
+            .chain(device_labels(&app.mics))
             .collect(),
         Menu::System => std::iter::once(String::from("System default"))
-            .chain(app.outputs.iter().map(|d| truncate_label(&d.label)))
+            .chain(device_labels(&app.outputs))
             .collect(),
         Menu::Mix => ["No audio", "Mic only", "System only", "Mic + system"]
             .map(String::from)
@@ -2101,5 +2142,72 @@ fn region_ready_overlay(app: &App) -> Element<'_, Message> {
                 .into(),
         ])
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(label: &str) -> AudioDevice {
+        AudioDevice {
+            id: label.to_owned(),
+            label: label.to_owned(),
+            is_default: false,
+        }
+    }
+
+    /// The real names on the development machine. Both mics share a 48-char
+    /// prefix, so truncating without stripping renders them identically and
+    /// the earpiece mic becomes unpickable.
+    #[test]
+    fn devices_sharing_a_prefix_stay_distinguishable() {
+        let mics = [
+            device("Cannon Point-LP High Definition Audio Controller Headphones Stereo Microphone"),
+            device("Cannon Point-LP High Definition Audio Controller Digital Microphone"),
+        ];
+        let labels = device_labels(&mics);
+        assert_ne!(labels[0], labels[1], "got {labels:?}");
+        assert!(labels[0].starts_with("Headphone"), "{labels:?}");
+        assert!(labels[1].starts_with("Digital"), "{labels:?}");
+    }
+
+    #[test]
+    fn four_outputs_sharing_a_prefix_all_differ() {
+        let outputs: Vec<AudioDevice> = [
+            "Cannon Point-LP High Definition Audio Controller Speaker",
+            "Cannon Point-LP High Definition Audio Controller HDMI / DisplayPort 1 Output",
+            "Cannon Point-LP High Definition Audio Controller HDMI / DisplayPort 2 Output",
+            "Cannon Point-LP High Definition Audio Controller HDMI / DisplayPort 3 Output",
+        ]
+        .iter()
+        .map(|l| device(l))
+        .collect();
+        let labels = device_labels(&outputs);
+        let unique: std::collections::HashSet<_> = labels.iter().collect();
+        assert_eq!(unique.len(), labels.len(), "collided: {labels:?}");
+    }
+
+    #[test]
+    fn every_label_fits_the_select() {
+        let mics = [device(&"x".repeat(200)), device("short one here")];
+        for label in device_labels(&mics) {
+            assert!(label.chars().count() <= LABEL_LIMIT, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_single_device_keeps_its_name() {
+        let one = [device("Digital Microphone")];
+        assert_eq!(device_labels(&one), vec!["Digital Microphone"]);
+    }
+
+    #[test]
+    fn stripping_never_empties_a_label() {
+        // Identical names: stripping must stop while a word remains.
+        let same = [device("Built-in Audio"), device("Built-in Audio")];
+        for label in device_labels(&same) {
+            assert!(!label.is_empty());
+        }
     }
 }

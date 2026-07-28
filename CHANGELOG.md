@@ -52,9 +52,15 @@ external programs being installed.
   audio for the length of the pause. Pause now drops buffers and shifts
   subsequent timestamps, leaving no gap. Verified: 13 s of recording with 6 s
   paused yields a 7.25 s file, not a 13 s one.
-- **Two audio devices with the same truncated label were interchangeable.**
-  Selection matched on the displayed string, so picking the second silently
-  chose the first. Options now carry their own identity.
+- **Audio devices were indistinguishable in the settings dropdowns.** Hardware
+  descriptions share long prefixes — both microphones here are "Cannon Point-LP
+  High Definition Audio Controller …", differing only in the last two words —
+  so truncating them to fit the select rendered them identically and the
+  headset mic could not be picked. Names now drop the words every device
+  shares, and shorten by cutting the *middle* rather than the tail, since
+  device names often differ only in their last word ("HDMI / DisplayPort 1/2/3
+  Output"). Selection also carries its own identity, so two devices that still
+  render alike remain distinct choices.
 - **A stale pidfile could signal an unrelated process.** `--stop` checked only
   that the pid existed, and the kernel recycles pids. It now verifies the
   process is actually this program.
