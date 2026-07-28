@@ -126,16 +126,17 @@ Both exist in `iced_layershell` 0.19.
 
 ## Unverified fixes
 
-Changed, believed correct, compiled and shipped — but the original failure was
-never reproduced, so nothing proves the change works. Treat as suspect until
-exercised in normal use.
+Changed and believed correct, but the original failure was never reproduced —
+treat as suspect until exercised in normal use.
 
 | What | Why it is unverified |
 |---|---|
 | **The dock appearing in the video after a force-stop** (the original bug report) | Force-stop needs a genuinely stuck pipeline — stop pressed twice more than 3 s apart while the pipeline refuses to finalise. Every stop under test succeeded normally, so the path never ran. |
-| GUI region selection and cropping | Requires dragging a rectangle on the overlay; only the CLI `--region` path was measured. |
-| Settings dropdown device identity | Requires opening settings and choosing between two similarly-named devices. |
 | The panel applet | Rebuilt and confirmed to start without crashing, but never run embedded in a real COSMIC panel. |
+
+Confirmed in use since: region selection and cropping from the GUI, device
+selection from the settings dropdowns, the four-edge region border, and the
+device refresh on opening settings.
 
 ---
 
