@@ -15,21 +15,27 @@ Two categories, and the difference matters:
 
 ## Open defects
 
-### 1. Region crop ignores the output's origin (multi-monitor)
+### 1. Region recording across two displays is refused, not corrected
 
-`Stream::position()` — the granted output's origin in the compositor's global
-coordinate space — is never read. On a single monitor it is `(0, 0)` and
-nothing breaks. With two, region coordinates are offset by exactly the second
-output's position and the wrong pixels are cropped.
+Region coordinates are relative to the top-left of the display the selection
+overlay covered; stream pixels are relative to the top-left of the display the
+portal granted. Those agree only when it is the **same** display — and the
+portal lets the user choose, so it need not be.
 
-The recorder prints a warning to stderr when it notices a non-zero origin on a
-region recording, but it cannot correct for it.
+`outputs::region_mismatch` now detects the case and the recording **fails with
+a clear message** instead of silently cropping the wrong pixels. It uses the
+overlay's size as the only identity available for the display the region was
+drawn on: equal sizes are not proof of a match, but different ones are proof of
+a mismatch. A single display can never mismatch and is short-circuited.
 
-**Fix:** carry an output identity from the region overlay through to the crop
-and reconcile it with `Stream::id()` / `mapping_id()`. That is a design change
-rather than a patch — the overlay, the dock and the portal each currently pick
-an output independently. See
-[libraries/iced-layershell.md](libraries/iced-layershell.md) §6.
+**Still not fixed:** two displays of the *same* size are indistinguishable this
+way, and the correct answer — record the region the user actually drew — needs
+real output identity carried from the overlay through to the crop. That means
+knowing which output the layer surface landed on, which `iced_layershell` does
+not report.
+
+**Unverified:** the development machine has one display (`eDP-1` at 0,0), so
+only the unit tests exercise the multi-display paths.
 
 ### 2. Surface morphing is a stack of timing workarounds
 
@@ -68,16 +74,20 @@ message if no frame arrives within `NO_FRAME_TIMEOUT`, and the output is
 rejected if it is smaller than `MIN_USABLE_OUTPUT`. Before that, this silently
 produced a zero-byte file reported as "Saved".
 
-### 4. Long dropdowns are clipped by the settings surface
+### 4. Long dropdowns would be clipped by the settings surface (latent)
 
 A layer surface cannot draw outside its own bounds, and a `pick_list` menu is
-drawn in an overlay layer *inside* the same surface. With many audio devices the
-menu is cut off at the surface edge.
+drawn in an overlay layer *inside* the same surface.
 
-Mitigated by sizing the settings surface generously.
+**Measured, not assumed:** the settings surface is 600 design px, the panel
+content is ~320, and a menu row is ~21 — so a dropdown has roughly 280 px of
+headroom. The largest list here (desktop audio, 5 entries) needs ~110. Clipping
+would need about **25 audio devices**, so this does not bite in practice.
 
-**Fix:** `LayerShellCustomAction::NewMenu`, which creates a real `xdg_popup`
-that the compositor keeps on screen.
+Left open because the headroom is a coincidence of the current layout rather
+than anything enforced. **Fix:** `LayerShellCustomAction::NewMenu`, which makes
+the menu a real `xdg_popup` the compositor keeps on screen — but note the
+`SetInputRegion` lesson below before reaching for surface actions.
 
 ### 5. The region border is a separate process
 

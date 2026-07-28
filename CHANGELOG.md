@@ -77,6 +77,11 @@ external programs being installed.
   library dependencies are computed by `dpkg-shlibdeps` rather than
   hand-listed.
 
+- **A region selected on one display could be cropped from another.** With two
+  monitors the selection overlay and the granted capture stream can be
+  different displays, whose coordinates do not agree. The recording now fails
+  with a clear message rather than silently recording the wrong pixels.
+
 ### Changed
 
 - **No more shelling out to other programs.** `pactl` (audio devices),

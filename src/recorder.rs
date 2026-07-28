@@ -546,14 +546,15 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
 
     let mut sized = stream.size;
     if let Some(region) = config.region {
-        // Both start at the granted output's top-left, so no offset is needed
-        // — provided it is the *same* output. See docs/known-issues.md #1.
-        if stream.position != (0, 0) {
-            eprintln!(
-                "cosmic-recorder: recording a region of an output at {:?}; if the selection was \
-                 drawn on a different monitor the crop will be wrong",
-                stream.position
-            );
+        // Region coords and stream pixels both start at the granted output's
+        // top-left, so no offset is needed — provided it is the *same* output.
+        // Cropping the wrong display silently is worse than not recording.
+        if let Some(reason) = crate::outputs::region_mismatch(
+            &crate::outputs::all(),
+            config.region_reference,
+            stream.position,
+        ) {
+            bail!("{reason}. Redraw the region on the display you are recording.");
         }
         let region = match config.region_reference {
             Some(reference) if reference != stream.size => region.scaled(reference, stream.size),
