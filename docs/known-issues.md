@@ -79,6 +79,20 @@ Mitigated by sizing the settings surface generously.
 **Fix:** `LayerShellCustomAction::NewMenu`, which creates a real `xdg_popup`
 that the compositor keeps on screen.
 
+### 5. The region border is a separate process
+
+The click-through border drawn during a region recording is a child process
+(`--overlay X,Y,WxH`), because `events_transparent` is creation-time only in
+`LayerShellSettings` and the main surface needs input.
+
+It now exits on its own if the parent dies, so an orphan no longer draws an
+undismissable rectangle forever. But the subprocess is unnecessary:
+`LayerShellCustomAction::SetInputRegion` sets the input region at runtime, and
+the `daemon` pattern allows a second surface with its own `events_transparent`.
+Both exist in `iced_layershell` 0.19.
+
+**Fix:** fold the overlay into the main process, with issue 2.
+
 ---
 
 ## Unverified fixes
@@ -92,7 +106,6 @@ exercised in normal use.
 | **The dock appearing in the video after a force-stop** (the original bug report) | Force-stop needs a genuinely stuck pipeline — stop pressed twice more than 3 s apart while the pipeline refuses to finalise. Every stop under test succeeded normally, so the path never ran. |
 | GUI region selection and cropping | Requires dragging a rectangle on the overlay; only the CLI `--region` path was measured. |
 | Settings dropdown device identity | Requires opening settings and choosing between two similarly-named devices. |
-| The in-process region border | The border and its click-through input region are drawn by the main surface now; that the rest of the screen still takes clicks needs a real region recording to confirm. |
 | The panel applet | Rebuilt and confirmed to start without crashing, but never run embedded in a real COSMIC panel. |
 
 ---

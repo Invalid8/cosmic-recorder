@@ -18,6 +18,7 @@ declared, ❌ outstanding.
 | `cosmic-randr` | `src/app.rs` — screen size | `cosmic-randr` (COSMIC-only) | ✅ replaced by a `wl_output`/`xdg_output` query |
 | `kill` | `src/main.rs`, `src/tray.rs` — signalling | `procps` | ✅ replaced by `libc::kill` / `libc::raise` |
 | `cosmic-recorder` | `applet/src/main.rs` | this package | ⚠️ intentional; now resolved next to the applet's own executable before falling back to `PATH` |
+| itself, `--overlay` | `src/app.rs` | this package | ⚠️ intentional; resolved via `current_exe()` |
 
 ### Why `pactl` could go
 

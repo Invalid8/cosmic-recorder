@@ -58,11 +58,8 @@ external programs being installed.
 - **A stale pidfile could signal an unrelated process.** `--stop` checked only
   that the pid existed, and the kernel recycles pids. It now verifies the
   process is actually this program.
-- Every tray menu click leaked a zombie process.
-- **The region border was a second process** that could be orphaned if the app
-  died. It is now drawn by the main surface, which goes fullscreen for the
-  recording and uses `SetInputRegion` to stay click-through everywhere except
-  the pill. `src/overlay.rs` and the internal `--overlay` flag are gone.
+- Every tray menu click leaked a zombie process, and every region recording
+  could orphan a click-through overlay that no longer had a parent.
 - `crop_values` could panic on a degenerate stream size.
 - The save folder is created if it has been moved or deleted since it was
   chosen, instead of failing opaquely at pipeline start.

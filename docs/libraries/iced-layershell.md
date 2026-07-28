@@ -59,10 +59,10 @@ Field by field:
   click), `Exclusive` (grab everything). `OnDemand` is what lets Escape reach
   the region overlay. `Exclusive` would let the dock own hotkeys but would
   break every other window's input.
-- **`events_transparent`** — click-through, and **creation-time only**. That
-  constraint used to force the region border into a separate process. It is
-  sidestepped by `SetInputRegion` (§2), which sets the input region at runtime,
-  so one surface can draw the border and still only take clicks on the pill.
+- **`events_transparent`** — click-through. **Creation-time only.** This one
+  constraint is why the region border is a whole separate process
+  (`src/overlay.rs`, launched as `--overlay X,Y,WxH`): the main surface needs
+  input, the border must not take it, and one surface cannot be both.
 
 ---
 
@@ -93,18 +93,16 @@ surface. The full set (`iced_layershell::actions::LayerShellCustomAction`):
 | `NewPopUp` / `NewMenu { settings, id }` | xdg-positioner popups |
 | `RemoveWindow`, `ForgetLastOutput` | teardown |
 
-Two of those rows matter here:
+The last three rows matter for this project and are currently unused:
 
-- **`SetInputRegion`** takes a `Fn(&WlRegion)` callback and sets the surface's
-  input region on the fly. The runtime clears the region first, then applies
-  the callback — so the callback defines the *whole* clickable area. This is
-  what lets a region recording draw its border in a fullscreen surface while
-  staying click-through everywhere but the pill. **Every mode that is not doing
-  that must restore a full-surface region**, or the surface comes back
-  click-dead where the old region was.
+- `SetInputRegion` takes a `Fn(&WlRegion)` callback and sets the surface's
+  input region on the fly. The "input transparency is creation-time only"
+  limitation that forces the separate overlay process **is not actually
+  binding in this version of the library.**
 - `NewLayerShell` (with the `daemon` build pattern rather than `application`)
-  creates additional surfaces, each with its own settings. That is the route to
-  one surface per mode — see §3.
+  creates additional surfaces, each with its own settings — including its own
+  `events_transparent`. That is the other way to get the border overlay
+  in-process.
 
 The macro also requires `Message: TryInto<LayerShellCustomActionWithId>`, which
 is why the catch-all `_ => Task::none()` arm exists in `update`: the generated
@@ -182,11 +180,15 @@ The compositor does not tell the app the output size until a surface exists and
 is configured. Bootstrapping is therefore awkward: the initial anchor/margin
 must be computed *before* there is anything to measure.
 
-`src/outputs.rs` binds `wl_output` and `zxdg_output_manager_v1` directly and
-does two roundtrips; `xdg_output.logical_size` is exactly the number needed, in
-exactly the right coordinate space. This replaced parsing `cosmic-randr list`,
-which worked on COSMIC and nowhere else. See
-[../runtime-dependencies.md](../runtime-dependencies.md).
+The code currently shells out to `cosmic-randr list` and parses its output —
+which works on COSMIC and nowhere else, adds an external binary dependency, and
+parses ANSI colour codes out of human-readable text.
+
+The library-level alternative is to bind `wl_output` and
+`zxdg_output_manager_v1` directly (`wayland-client` and `wayland-protocols` are
+already in the dependency tree via `layershellev`) and do one `roundtrip`.
+`xdg_output.logical_size` is exactly the number needed, in exactly the right
+coordinate space. See [../runtime-dependencies.md](../runtime-dependencies.md).
 
 `StartMode` also matters here and is left at its default:
 

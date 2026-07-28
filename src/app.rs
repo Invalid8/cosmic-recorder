@@ -23,8 +23,7 @@ use iced::{
     mouse,
 };
 use iced_layershell::application;
-use iced_layershell::actions::ActionCallback;
-use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer, WlRegion};
+use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer};
 use iced_layershell::settings::{LayerShellSettings, Settings};
 use iced_layershell::to_layer_message;
 use tokio::sync::{mpsc, oneshot};
@@ -314,6 +313,8 @@ struct App {
     tray: Option<zbus::Connection>,
     /// A tray registration is in flight (guards double-starts).
     tray_starting: bool,
+    /// The click-through region border drawn while a region recording runs.
+    overlay_child: Option<std::process::Child>,
     /// How to stop a hidden recording, shown on the countdown card.
     stop_hint: String,
     /// Launched with `--record`: start the countdown right after boot.
@@ -394,6 +395,7 @@ impl App {
             panel_anim: None,
             tray: None,
             tray_starting: false,
+            overlay_child: None,
             stop_hint,
             autostart_record: record_now && mode == Mode::Dock,
             overlay_size: None,
@@ -432,7 +434,6 @@ impl App {
     fn surface_size(&self) -> (u32, u32) {
         match self.mode {
             Mode::RegionSelect | Mode::RegionReady => self.screen,
-            Mode::Compact if self.border_visible() => self.screen,
             Mode::Compact => {
                 floating_surface(Mode::Compact, self.scale, false, self.recorder_hidden())
             }
@@ -440,33 +441,10 @@ impl App {
         }
     }
 
-    /// A region recording draws its border in this surface, so the surface
-    /// covers the screen and everything but the pill is click-through.
-    fn border_visible(&self) -> bool {
-        self.recording.is_some() && self.target == Target::Region && self.region.is_some()
-    }
-
-    /// The pill's rectangle in screen coordinates, or `None` when hidden.
-    /// This is the only part of a fullscreen recording surface that takes
-    /// input; the rest is transparent to clicks.
-    fn pill_rect(&self) -> Option<(i32, i32, i32, i32)> {
-        if self.recorder_hidden() {
-            return None;
-        }
-        let (w, h) = floating_surface(Mode::Compact, self.scale, false, false);
-        let (sw, sh) = (self.screen.0 as f32, self.screen.1 as f32);
-        let left = (self.pos.0 - w as f32 / 2.0).clamp(0.0, (sw - w as f32).max(0.0));
-        let top = (sh - self.pos.1 - h as f32).clamp(0.0, (sh - h as f32).max(0.0));
-        Some((left as i32, top as i32, w as i32, h as i32))
-    }
-
     /// Re-anchor the surface for the current mode at the dragged position.
     /// The bar edge stays put: panels grow away from it (up normally, down
     /// when the dock lives in the top half of the screen).
     fn morph(&self) -> Task<Message> {
-        if self.border_visible() {
-            return Task::batch([self.morph_fullscreen(), self.apply_input_region()]);
-        }
         let size = self.surface_size();
         let (sw, sh) = (self.screen.0 as f32, self.screen.1 as f32);
         let (w, h) = (size.0 as f32, size.1 as f32);
@@ -487,35 +465,11 @@ impl App {
         Task::batch([
             Task::done(Message::AnchorSizeChange(anchor, size)),
             Task::done(Message::MarginChange(margin)),
-            // The region set while recording is in the old, fullscreen
-            // coordinate space; leaving it would make the dock click-dead.
-            full_input_region(size),
         ])
-    }
-
-    /// Restrict input to the pill, leaving the rest of a fullscreen recording
-    /// surface transparent to clicks. Without this the surface would swallow
-    /// every click on the desktop.
-    fn apply_input_region(&self) -> Task<Message> {
-        // While dragging, the whole surface must take input so the
-        // click-to-place gesture works anywhere on screen.
-        let rect = if self.dragging {
-            Some((0, 0, self.screen.0 as i32, self.screen.1 as i32))
-        } else {
-            self.pill_rect()
-        };
-        Task::done(Message::SetInputRegion(ActionCallback::new(
-            move |region: &WlRegion| {
-                if let Some((x, y, w, h)) = rect {
-                    region.add(x, y, w, h);
-                }
-            },
-        )))
     }
 
     fn morph_fullscreen(&self) -> Task<Message> {
         Task::batch([
-            full_input_region(self.screen),
             Task::done(Message::AnchorSizeChange(
                 Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
                 (0, 0),
@@ -526,10 +480,11 @@ impl App {
 
     /// Center of the screen (no anchors): the countdown card.
     fn morph_center(&self) -> Task<Message> {
-        let size = floating_surface(Mode::Countdown, self.scale, false, false);
         Task::batch([
-            full_input_region(size),
-            Task::done(Message::AnchorSizeChange(Anchor::empty(), size)),
+            Task::done(Message::AnchorSizeChange(
+                Anchor::empty(),
+                floating_surface(Mode::Countdown, self.scale, false, false),
+            )),
             Task::done(Message::MarginChange((0, 0, 0, 0))),
         ])
     }
@@ -739,8 +694,13 @@ fn discard_pending(app: &mut App) -> Task<Message> {
     Task::perform(stream.close(), |_| Message::PortalClosed)
 }
 
-/// Tear down the panel indicator.
+/// Tear down the recording chrome: the region border overlay process and the
+/// panel indicator.
 fn end_recording_ui(app: &mut App) {
+    if let Some(mut child) = app.overlay_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     app.tray = None;
     app.tray_starting = false;
 }
@@ -790,6 +750,21 @@ fn start_recording(app: &mut App) -> Task<Message> {
     app.status = String::from("Starting…");
     app.mode = Mode::Compact;
     app.show_picker = false;
+
+    // Region recordings keep their border visible via a click-through
+    // overlay process (input transparency is creation-time only).
+    if app.target == Target::Region
+        && let Some((region, _)) = app.region
+        && let Ok(exe) = std::env::current_exe()
+    {
+        app.overlay_child = std::process::Command::new(exe)
+            .args([
+                "--overlay",
+                &format!("{},{},{}x{}", region.x, region.y, region.width, region.height),
+            ])
+            .spawn()
+            .ok();
+    }
 
     let config = app.recording_config();
     Task::batch([
@@ -1561,7 +1536,6 @@ fn view(app: &App) -> Element<'_, Message> {
         Mode::RegionSelect => region_overlay(app),
         Mode::RegionReady => region_ready_overlay(app),
         Mode::Countdown => countdown_card(app),
-        Mode::Compact if app.border_visible() => recording_overlay(app),
         Mode::Compact if app.recorder_hidden() => {
             Space::new().width(Length::Fill).height(Length::Fill).into()
         }
@@ -1626,63 +1600,6 @@ fn stack_items<'a>(app: &App, items: Vec<Element<'a, Message>>) -> Element<'a, M
         .align_x(Alignment::Center)
         .align_y(align_y)
         .into()
-}
-
-/// Accept input across the whole surface — the default, and what every mode
-/// except a bordered region recording needs.
-fn full_input_region(size: (u32, u32)) -> Task<Message> {
-    Task::done(Message::SetInputRegion(ActionCallback::new(
-        move |region: &WlRegion| {
-            region.add(0, 0, size.0 as i32, size.1 as i32);
-        },
-    )))
-}
-
-/// A region recording: the border around the captured area, plus the pill if
-/// it is meant to be visible. Drawn in one fullscreen surface rather than the
-/// separate `--overlay` process this replaced.
-fn recording_overlay(app: &App) -> Element<'_, Message> {
-    let Some((region, _)) = app.region else {
-        return Space::new().into();
-    };
-    // The border sits entirely OUTSIDE the recorded rectangle — videocrop keeps
-    // only the region's own pixels and its even-rounding only shrinks — so it
-    // is visible on screen but never in the video.
-    const GAP: f32 = 4.0;
-    const BORDER: f32 = 3.0;
-    let x = (region.x as f32 - GAP - BORDER).max(0.0);
-    let y = (region.y as f32 - GAP - BORDER).max(0.0);
-    let w = region.width as f32 + 2.0 * (GAP + BORDER);
-    let h = region.height as f32 + 2.0 * (GAP + BORDER);
-    let frame = container(Space::new().width(w).height(h)).style(|_: &iced::Theme| {
-        iced::widget::container::Style {
-            border: iced::Border {
-                color: theme::accent_color(),
-                width: BORDER,
-                radius: (8.0 * app.scale).into(),
-            },
-            ..Default::default()
-        }
-    });
-    let border: Element<_> =
-        column![Space::new().height(y), row![Space::new().width(x), frame]].into();
-
-    if app.recorder_hidden() {
-        return border;
-    }
-    let (pw, ph) = floating_surface(Mode::Compact, app.scale, false, false);
-    let (sw, sh) = (app.screen.0 as f32, app.screen.1 as f32);
-    let left = (app.pos.0 - pw as f32 / 2.0).clamp(0.0, (sw - pw as f32).max(0.0));
-    let top = (sh - app.pos.1 - ph as f32).clamp(0.0, (sh - ph as f32).max(0.0));
-    stack(vec![
-        border,
-        column![
-            Space::new().height(top),
-            row![Space::new().width(left), compact_pill(app)],
-        ]
-        .into(),
-    ])
-    .into()
 }
 
 /// The bar drawn at the cursor inside the fullscreen drag surface.
