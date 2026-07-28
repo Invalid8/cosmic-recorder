@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use iced::widget::{Space, column, container, row, stack};
-use iced::{Color, Element, Task};
+use iced::{Color, Element, Length, Task};
 use iced_layershell::application;
 use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer};
 use iced_layershell::settings::{LayerShellSettings, Settings};
@@ -75,6 +75,11 @@ const GAP: f32 = 4.0;
 const BORDER: f32 = 3.0;
 
 /// One edge bar, positioned by leading spacers.
+///
+/// Each bar fills the surface so that `stack` — which takes its size from the
+/// *first* layer — does not clip the later ones. Without this only the top edge
+/// was drawn: the stack ended a few pixels below it and the other three were
+/// laid out past its bounds.
 fn bar(x: f32, y: f32, w: f32, h: f32) -> Element<'static, Message> {
     column![
         Space::new().height(y),
@@ -84,6 +89,8 @@ fn bar(x: f32, y: f32, w: f32, h: f32) -> Element<'static, Message> {
                 .style(theme::fill(theme::accent_color(), 1.0)),
         ],
     ]
+    .width(Length::Fill)
+    .height(Length::Fill)
     .into()
 }
 
@@ -120,5 +127,8 @@ fn view(overlay: &Overlay) -> Element<'_, Message> {
     if right + BORDER <= sw {
         edges.push(bar(right, ry - GAP, BORDER, rh + 2.0 * GAP));
     }
-    stack(edges).into()
+    stack(edges)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
