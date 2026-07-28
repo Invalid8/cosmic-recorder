@@ -5,3 +5,5 @@
 /.issues-image
 # Per-machine tool permissions
 /.claude
+# Local demo footage — published as release assets, not committed
+/demo
