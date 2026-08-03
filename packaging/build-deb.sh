@@ -114,6 +114,7 @@ Depends: $shlibs,
 Recommends: xdg-desktop-portal-cosmic | xdg-desktop-portal-wlr | xdg-desktop-portal,
  pipewire-pulse | pulseaudio,
  gstreamer1.0-vaapi | gstreamer1.0-plugins-va,
+ gstreamer1.0-plugins-ugly,
  gstreamer1.0-libav | gstreamer1.0-fdkaac,
  libvulkan1, mesa-vulkan-drivers
 Description: Screen recorder for the COSMIC desktop

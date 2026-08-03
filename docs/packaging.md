@@ -88,9 +88,9 @@ Two further choices are deliberate:
 - **Encoders get no `Depends` row.** `h264parse` already makes
   `gstreamer1.0-plugins-bad` mandatory, and that package also ships
   `vah264lpenc`, `openh264enc` and `voaacenc` — so an H.264 and an AAC encoder
-  are guaranteed. Faster/better ones are `Recommends`, since `pick_encoder`
-  takes whichever it finds. Requiring `x264enc` would make the package
-  uninstallable on a machine with hardware VA-API and no `plugins-ugly`.
+  are guaranteed. Faster/better ones, including `x264enc` from
+  `gstreamer1.0-plugins-ugly`, are `Recommends`; making them hard dependencies
+  would penalise machines that already have working hardware VA-API.
 - **`xdg-desktop-portal-cosmic` is `Recommends`, not `Depends`.** The app is
   built for COSMIC but works on any desktop whose portal implements
   ScreenCast, and hard-depending would drag COSMIC onto other desktops.

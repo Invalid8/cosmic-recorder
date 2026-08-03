@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 
-use recorder::{Config, Region, SoundMix};
+use recorder::{Config, FrameRate, RecordingProfile, Region, SoundMix};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -33,6 +33,9 @@ OPTIONS (with --cli):
   --audio <mic|system|both>    capture microphone, system audio, or a mix
   --region <X,Y,WxH>           record only that part of the screen
   --quality <native|1080|720>  cap the output resolution
+  --profile <balanced|high|maximum>
+                                choose encoding effort and visual quality
+  --fps <30|60>                set the output frame rate
   --mic-device <NAME>          capture device name (see --check)
   --save-dir <PATH>            where to write (default: your Videos folder)
 
@@ -100,7 +103,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--check") {
-        print!("cosmic-recorder {VERSION}\n\n{}", recorder::registry_report());
+        print!(
+            "cosmic-recorder {VERSION}\n\n{}",
+            recorder::registry_report()
+        );
         return Ok(());
     }
     if args.iter().any(|a| a == "--remove-shortcut") {
@@ -212,8 +218,40 @@ fn parse_config(args: &[String]) -> Result<Config> {
                     other => bail!("--quality needs 'native', '1080' or '720', got {other:?}"),
                 }
             }
+            "--profile" => {
+                config.profile = match iter.next() {
+                    Some("balanced") => RecordingProfile::Balanced,
+                    Some("high") => RecordingProfile::High,
+                    Some("maximum") | Some("max") => RecordingProfile::Maximum,
+                    other => {
+                        bail!("--profile needs 'balanced', 'high' or 'maximum', got {other:?}")
+                    }
+                }
+            }
+            "--fps" => {
+                config.framerate = match iter.next() {
+                    Some("30") => FrameRate::Fps30,
+                    Some("60") => FrameRate::Fps60,
+                    other => bail!("--fps needs '30' or '60', got {other:?}"),
+                }
+            }
             other => bail!("unknown option {other:?} (see --help)"),
         }
     }
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_recording_quality_controls() {
+        let args = ["--cli", "--profile", "maximum", "--fps", "30"]
+            .map(String::from)
+            .to_vec();
+        let config = parse_config(&args).unwrap();
+        assert_eq!(config.profile, RecordingProfile::Maximum);
+        assert_eq!(config.framerate, FrameRate::Fps30);
+    }
 }

@@ -31,7 +31,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::AppConfig;
 use crate::icons::{self, icon};
 use crate::outputs;
-use crate::recorder::{self, AudioDevice, Control, PortalStream, Quality, Region, SoundMix};
+use crate::recorder::{
+    self, AudioDevice, Control, FrameRate, PortalStream, Quality, RecordingProfile, Region,
+    SoundMix,
+};
 use crate::theme;
 
 const DESIGN_SCREEN_WIDTH: f32 = 1280.0;
@@ -125,7 +128,7 @@ fn floating_surface(mode: Mode, scale: f32, show_picker: bool, hidden: bool) -> 
     match mode {
         Mode::Dock if show_picker => (su(620.0), su(150.0)),
         Mode::Dock => (su(620.0), su(78.0)),
-        Mode::Settings => (su(620.0), su(600.0)),
+        Mode::Settings => (su(620.0), su(680.0)),
         // Recording with the UI hidden: a 1×1 dot of nothing.
         Mode::Compact if hidden => (1, 1),
         Mode::Compact => (su(400.0), su(70.0)),
@@ -223,7 +226,10 @@ fn device_labels(devices: &[AudioDevice]) -> Vec<String> {
         }
     }
 
-    labels.into_iter().map(|words| elide(&words.join(" "))).collect()
+    labels
+        .into_iter()
+        .map(|words| elide(&words.join(" ")))
+        .collect()
 }
 
 /// Shorten by cutting the *middle*, not the tail.
@@ -252,6 +258,8 @@ enum Menu {
     Mic,
     System,
     Mix,
+    Profile,
+    FrameRate,
     Quality,
     SaveDir,
     ShowUi,
@@ -536,6 +544,8 @@ impl App {
             mic_device: self.config.mic_device.clone(),
             system_device: self.config.system_device.clone(),
             quality: self.config.quality,
+            profile: self.config.profile,
+            framerate: self.config.framerate,
             save_dir: self.config.save_dir.clone(),
             ..recorder::Config::default()
         };
@@ -709,9 +719,7 @@ fn request_recording(app: &mut App) -> Task<Message> {
     Task::perform(recorder::open_portal_stream(), move |result| {
         Message::PortalReady(
             generation,
-            result
-                .map(PendingStream::new)
-                .map_err(|e| e.to_string()),
+            result.map(PendingStream::new).map_err(|e| e.to_string()),
         )
     })
 }
@@ -803,7 +811,10 @@ fn start_recording(app: &mut App) -> Task<Message> {
         app.overlay_child = std::process::Command::new(exe)
             .args([
                 "--overlay",
-                &format!("{},{},{}x{}", region.x, region.y, region.width, region.height),
+                &format!(
+                    "{},{},{}x{}",
+                    region.x, region.y, region.width, region.height
+                ),
             ])
             .spawn()
             .ok();
@@ -1341,8 +1352,8 @@ fn on_event(app: &mut App, ev: Event) -> Task<Message> {
                 });
                 app.pos.0 = (position.x - grab.x + w / 2.0).clamp(0.0, sw);
                 app.pos.1 = (sh - (position.y - grab.y) - h).clamp(0.0, sh);
-                let traveled = (app.pos.0 - app.drag_origin.0).abs()
-                    + (app.pos.1 - app.drag_origin.1).abs();
+                let traveled =
+                    (app.pos.0 - app.drag_origin.0).abs() + (app.pos.1 - app.drag_origin.1).abs();
                 if traveled > DRAG_PLACE_THRESHOLD {
                     app.drag_moved = true;
                 }
@@ -1475,6 +1486,8 @@ fn menu_options(app: &App, menu: Menu) -> Vec<MenuOption> {
         Menu::Mix => ["No audio", "Mic only", "System only", "Mic + system"]
             .map(String::from)
             .to_vec(),
+        Menu::Profile => ["Balanced", "High", "Maximum"].map(String::from).to_vec(),
+        Menu::FrameRate => ["30 fps", "60 fps"].map(String::from).to_vec(),
         Menu::Quality => ["Native", "1080p", "720p"].map(String::from).to_vec(),
         Menu::SaveDir => save_dir_options().iter().map(|p| dir_label(p)).collect(),
         Menu::ShowUi => ["Hidden", "Visible"].map(String::from).to_vec(),
@@ -1506,6 +1519,15 @@ fn menu_current(app: &App, menu: Menu) -> usize {
             SoundMix::Mic => 1,
             SoundMix::System => 2,
             SoundMix::MicAndSystem => 3,
+        },
+        Menu::Profile => match app.config.profile {
+            RecordingProfile::Balanced => 0,
+            RecordingProfile::High => 1,
+            RecordingProfile::Maximum => 2,
+        },
+        Menu::FrameRate => match app.config.framerate {
+            FrameRate::Fps30 => 0,
+            FrameRate::Fps60 => 1,
         },
         Menu::Quality => match app.config.quality {
             Quality::Native => 0,
@@ -1543,6 +1565,20 @@ fn menu_apply(app: &mut App, menu: Menu, index: usize) {
                 1 => SoundMix::Mic,
                 2 => SoundMix::System,
                 _ => SoundMix::MicAndSystem,
+            };
+        }
+        Menu::Profile => {
+            app.config.profile = match index {
+                0 => RecordingProfile::Balanced,
+                1 => RecordingProfile::High,
+                _ => RecordingProfile::Maximum,
+            };
+        }
+        Menu::FrameRate => {
+            app.config.framerate = if index == 0 {
+                FrameRate::Fps30
+            } else {
+                FrameRate::Fps60
             };
         }
         Menu::Quality => {
@@ -1741,8 +1777,10 @@ fn drag_overlay(app: &App) -> Element<'_, Message> {
 /// A grip that drags the whole surface around the screen.
 fn drag_handle(app: &App, width: f32, height: f32) -> Element<'static, Message> {
     let dot = || {
-        container(Space::new().width(app.s(3.0)).height(app.s(3.0)))
-            .style(theme::fill(Color::from_rgba(1.0, 1.0, 1.0, 0.53), app.s(2.0)))
+        container(Space::new().width(app.s(3.0)).height(app.s(3.0))).style(theme::fill(
+            Color::from_rgba(1.0, 1.0, 1.0, 0.53),
+            app.s(2.0),
+        ))
     };
     let dots = column![dot(), dot(), dot(), dot()]
         .spacing(app.s(4.0))
@@ -1795,7 +1833,10 @@ fn dock_bar(app: &App) -> Element<'_, Message> {
     .on_press(Message::RecordPressed);
 
     let text_stack = column![
-        text("Cosmic").size(s(13.0)).font(theme::BRAND).color(theme::TEXT),
+        text("Cosmic")
+            .size(s(13.0))
+            .font(theme::BRAND)
+            .color(theme::TEXT),
         text(app.status.clone())
             .size(s(10.0))
             .font(theme::BODY)
@@ -1812,7 +1853,10 @@ fn dock_bar(app: &App) -> Element<'_, Message> {
         .spacing(s(7.0))
         .align_y(Alignment::Center),
     )
-    .style(theme::chip(app.scale, app.show_picker || app.target != Target::FullScreen))
+    .style(theme::chip(
+        app.scale,
+        app.show_picker || app.target != Target::FullScreen,
+    ))
     .padding([s(12.0), s(12.0)])
     .height(s(42.0))
     .on_press(Message::PickerToggle);
@@ -1823,12 +1867,21 @@ fn dock_bar(app: &App) -> Element<'_, Message> {
         text_stack,
         icon_chip(
             app,
-            if app.mic_muted { icons::MIC_OFF } else { icons::MIC },
+            if app.mic_muted {
+                icons::MIC_OFF
+            } else {
+                icons::MIC
+            },
             Message::MicToggle,
             !app.mic_muted && app.config.mix != SoundMix::None,
         ),
         capture,
-        icon_chip(app, icons::SETTINGS, Message::SettingsToggle, app.mode == Mode::Settings),
+        icon_chip(
+            app,
+            icons::SETTINGS,
+            Message::SettingsToggle,
+            app.mode == Mode::Settings
+        ),
         icon_chip(app, icons::X, Message::Quit, false),
     ]
     .spacing(s(10.0))
@@ -1844,8 +1897,18 @@ fn picker_row(app: &App) -> Element<'_, Message> {
     // Only real children go in the row — an empty placeholder would add a
     // phantom spacing gap and make the right padding look wider.
     let mut pills = row![
-        icon_chip(app, icons::SCAN, Message::PickFullScreen, app.target == Target::FullScreen),
-        icon_chip(app, icons::SQUARE, Message::PickRegion, app.target == Target::Region),
+        icon_chip(
+            app,
+            icons::SCAN,
+            Message::PickFullScreen,
+            app.target == Target::FullScreen
+        ),
+        icon_chip(
+            app,
+            icons::SQUARE,
+            Message::PickRegion,
+            app.target == Target::Region
+        ),
     ]
     .spacing(app.s(8.0))
     .align_y(Alignment::Center);
@@ -1908,7 +1971,11 @@ fn compact_pill(app: &App) -> Element<'_, Message> {
         icon_chip(app, pause_glyph, Message::PauseToggle, paused),
         icon_chip(
             app,
-            if app.mic_muted { icons::MIC_OFF } else { icons::MIC },
+            if app.mic_muted {
+                icons::MIC_OFF
+            } else {
+                icons::MIC
+            },
             Message::MicToggle,
             false,
         ),
@@ -1986,29 +2053,33 @@ fn settings_panel(app: &App) -> Element<'_, Message> {
             .color(theme::TEXT_FAINT)
     };
 
-    let setting_row = |glyph: char, name: &'static str, menu: Menu, active: bool| -> Element<'static, Message> {
-        let options = menu_options(app, menu);
-        let selected = options.get(menu_current(app, menu)).cloned();
-        row![
+    let setting_row =
+        |glyph: char, name: &'static str, menu: Menu, active: bool| -> Element<'static, Message> {
+            let options = menu_options(app, menu);
+            let selected = options.get(menu_current(app, menu)).cloned();
             row![
-                icon(glyph, s(14.0)).color(theme::TEXT),
-                text(name).size(s(11.0)).font(theme::BODY_BOLD).color(theme::TEXT),
+                row![
+                    icon(glyph, s(14.0)).color(theme::TEXT),
+                    text(name)
+                        .size(s(11.0))
+                        .font(theme::BODY_BOLD)
+                        .color(theme::TEXT),
+                ]
+                .spacing(s(8.0))
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+                pick_list(options, selected, move |option: MenuOption| {
+                    Message::MenuPicked(menu, option.index)
+                })
+                .style(theme::select(app.scale, active))
+                .menu_style(theme::select_menu(app.scale))
+                .font(theme::MONO)
+                .text_size(s(10.5))
+                .padding([s(5.0), s(9.0)]),
             ]
-            .spacing(s(8.0))
             .align_y(Alignment::Center)
-            .width(Length::Fill),
-            pick_list(options, selected, move |option: MenuOption| {
-                Message::MenuPicked(menu, option.index)
-            })
-            .style(theme::select(app.scale, active))
-            .menu_style(theme::select_menu(app.scale))
-            .font(theme::MONO)
-            .text_size(s(10.5))
-            .padding([s(5.0), s(9.0)]),
-        ]
-        .align_y(Alignment::Center)
-        .into()
-    };
+            .into()
+        };
 
     let mic_active = matches!(app.config.mix, SoundMix::Mic | SoundMix::MicAndSystem);
     let sys_active = matches!(app.config.mix, SoundMix::System | SoundMix::MicAndSystem);
@@ -2029,17 +2100,43 @@ fn settings_panel(app: &App) -> Element<'_, Message> {
         section("AUDIO SOURCES"),
         setting_row(icons::MIC, "Microphone", Menu::Mic, mic_active),
         setting_row(icons::VOLUME, "Desktop audio", Menu::System, sys_active),
-        setting_row(icons::SLIDERS, "Sound mix", Menu::Mix, app.config.mix != SoundMix::None),
+        setting_row(
+            icons::SLIDERS,
+            "Sound mix",
+            Menu::Mix,
+            app.config.mix != SoundMix::None
+        ),
         section("CAPTURE"),
-        setting_row(icons::MONITOR, "Quality", Menu::Quality, false),
+        setting_row(
+            icons::SLIDERS,
+            "Profile",
+            Menu::Profile,
+            app.config.profile != RecordingProfile::Balanced
+        ),
+        setting_row(
+            icons::PLAY,
+            "Frame rate",
+            Menu::FrameRate,
+            app.config.framerate == FrameRate::Fps60
+        ),
+        setting_row(icons::MONITOR, "Resolution", Menu::Quality, false),
         setting_row(icons::FOLDER, "Save to", Menu::SaveDir, false),
         setting_row(
-            if app.config.show_recorder { icons::EYE } else { icons::EYE_OFF },
+            if app.config.show_recorder {
+                icons::EYE
+            } else {
+                icons::EYE_OFF
+            },
             "Recorder in video",
             Menu::ShowUi,
             app.config.show_recorder,
         ),
-        setting_row(icons::PALETTE, "Accent color", Menu::Accent, !app.config.classic_accent),
+        setting_row(
+            icons::PALETTE,
+            "Accent color",
+            Menu::Accent,
+            !app.config.classic_accent
+        ),
     ]
     .spacing(s(11.0))
     .width(s(386.0));
@@ -2108,8 +2205,11 @@ fn region_ready_overlay(app: &App) -> Element<'_, Message> {
             .padding([s(9.0), s(14.0)]),
             button(
                 row![
-                    container(Space::new().width(s(9.0)).height(s(9.0)))
-                        .style(theme::ring(Color::WHITE, 2.0, s(5.0))),
+                    container(Space::new().width(s(9.0)).height(s(9.0))).style(theme::ring(
+                        Color::WHITE,
+                        2.0,
+                        s(5.0)
+                    )),
                     text("Record").size(s(12.0)).font(theme::BODY_BOLD),
                 ]
                 .spacing(s(8.0))
@@ -2164,7 +2264,10 @@ fn region_ready_overlay(app: &App) -> Element<'_, Message> {
             .height(y)
             .style(theme::veil),
         row![
-            container(Space::new()).width(x).height(h).style(theme::veil),
+            container(Space::new())
+                .width(x)
+                .height(h)
+                .style(theme::veil),
             container(Space::new())
                 .width(w)
                 .height(h)

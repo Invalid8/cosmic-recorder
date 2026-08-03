@@ -51,10 +51,12 @@ pub fn run(region: Region) -> Result<()> {
         |_state: &mut Overlay, _msg: Message| Task::<Message>::none(),
         view,
     )
-    .style(|_state: &Overlay, _theme: &iced::Theme| iced::theme::Style {
-        background_color: Color::TRANSPARENT,
-        text_color: theme::TEXT,
-    })
+    .style(
+        |_state: &Overlay, _theme: &iced::Theme| iced::theme::Style {
+            background_color: Color::TRANSPARENT,
+            text_color: theme::TEXT,
+        },
+    )
     .settings(Settings {
         layer_settings: LayerShellSettings {
             anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
@@ -127,8 +129,5 @@ fn view(overlay: &Overlay) -> Element<'_, Message> {
     if right + BORDER <= sw {
         edges.push(bar(right, ry - GAP, BORDER, rh + 2.0 * GAP));
     }
-    stack(edges)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    stack(edges).width(Length::Fill).height(Length::Fill).into()
 }

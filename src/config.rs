@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::recorder::{Quality, SoundMix};
+use crate::recorder::{FrameRate, Quality, RecordingProfile, SoundMix};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub mic_device: Option<String>,
     pub system_device: Option<String>,
     pub quality: Quality,
+    pub profile: RecordingProfile,
+    pub framerate: FrameRate,
     pub save_dir: Option<PathBuf>,
     /// Keep the recording pill visible while recording. Off by default so the
     /// recorder UI does not end up in the captured video.
@@ -23,6 +25,19 @@ pub struct AppConfig {
     /// Keep the classic Cosmo red instead of following the COSMIC theme's
     /// accent color (the default follows the system).
     pub classic_accent: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_configs_gain_high_quality_defaults() {
+        let config: AppConfig = serde_json::from_str(r#"{"quality":"P1080"}"#).unwrap();
+        assert_eq!(config.quality, Quality::P1080);
+        assert_eq!(config.profile, RecordingProfile::High);
+        assert_eq!(config.framerate, FrameRate::Fps60);
+    }
 }
 
 fn config_path() -> PathBuf {

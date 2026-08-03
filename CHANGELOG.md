@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Balanced, High and Maximum recording profiles, independent of the existing
+  native/1080p/720p resolution cap.
+- A persistent 30/60 fps setting in both the graphical app and CLI. New and
+  migrated configurations default to High at 60 fps.
+- Startup diagnostics report the chosen encoder, output geometry, frame rate,
+  profile and target bitrate.
+
+### Changed
+
+- H.264 encoders are tuned individually: quality-oriented VA-API settings,
+  constant-quality x264, and screen-content OpenH264 settings replace the old
+  generic property list. OpenH264 can use up to four encoding threads.
+- Bitrate now scales with pixels per second and profile instead of the square
+  root of frame size, preserving bits per pixel at higher resolutions and
+  frame rates.
+- High and Maximum resolution caps use Catmull-Rom/Lanczos scaling rather than
+  the default bilinear filter.
+- `videoconvert` now precedes `videorate`, so compositor DMABuf formats are
+  normalised before the constant-frame-rate stage.
+
 ## [0.2.0] — 2026-07-26
 
 The stabilisation release: the recording engine no longer leaks capture

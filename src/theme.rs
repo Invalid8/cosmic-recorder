@@ -35,8 +35,7 @@ pub const DEFAULT_ACCENT: Color = Color::from_rgb(1.0, 0.231, 0.188); // #FF3B30
 
 /// Live accent, packed 0x00RRGGBB. Defaults to Cosmo red; set from the
 /// user's COSMIC theme at startup (and when the setting changes).
-static ACCENT_PACKED: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0x00FF_3B30);
+static ACCENT_PACKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x00FF_3B30);
 
 pub fn set_accent(color: Color) {
     let packed = ((color.r.clamp(0.0, 1.0) * 255.0) as u32) << 16
@@ -47,11 +46,7 @@ pub fn set_accent(color: Color) {
 
 pub fn accent_color() -> Color {
     let packed = ACCENT_PACKED.load(std::sync::atomic::Ordering::Relaxed);
-    Color::from_rgb8(
-        (packed >> 16) as u8,
-        (packed >> 8) as u8,
-        packed as u8,
-    )
+    Color::from_rgb8((packed >> 16) as u8, (packed >> 8) as u8, packed as u8)
 }
 
 /// The accent of the user's COSMIC theme (Dark or Light per the current
@@ -71,20 +66,12 @@ pub fn detect_system_accent() -> Option<Color> {
     let mut versions: Vec<u32> = std::fs::read_dir(&theme_dir)
         .ok()?
         .flatten()
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .to_str()?
-                .strip_prefix('v')?
-                .parse()
-                .ok()
-        })
+        .filter_map(|entry| entry.file_name().to_str()?.strip_prefix('v')?.parse().ok())
         .collect();
     versions.sort_unstable_by(|a, b| b.cmp(a));
 
     for version in versions {
-        let Ok(raw) = std::fs::read_to_string(theme_dir.join(format!("v{version}/accent")))
-        else {
+        let Ok(raw) = std::fs::read_to_string(theme_dir.join(format!("v{version}/accent"))) else {
             continue;
         };
         if let Some(color) = parse_accent(&raw) {
@@ -164,27 +151,57 @@ fn rounded(fill: Color, line: Color, radius: f32) -> container::Style {
 
 /// The main dock bar: #080809D8 on #FFFFFF30, radius 14.
 pub fn dock(s: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| rounded(Color::from_rgba8(0x08, 0x08, 0x09, 0.85), white(0.19), 14.0 * s)
+    move |_| {
+        rounded(
+            Color::from_rgba8(0x08, 0x08, 0x09, 0.85),
+            white(0.19),
+            14.0 * s,
+        )
+    }
 }
 
 /// Floating pills (compact recorder): #080809D8 on #FFFFFF30, radius 14.
 pub fn pill(s: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| rounded(Color::from_rgba8(0x08, 0x08, 0x09, 0.92), white(0.19), 14.0 * s)
+    move |_| {
+        rounded(
+            Color::from_rgba8(0x08, 0x08, 0x09, 0.92),
+            white(0.19),
+            14.0 * s,
+        )
+    }
 }
 
 /// The screen picker popup: same glass, radius 12.
 pub fn picker(s: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| rounded(Color::from_rgba8(0x08, 0x08, 0x09, 0.92), white(0.19), 12.0 * s)
+    move |_| {
+        rounded(
+            Color::from_rgba8(0x08, 0x08, 0x09, 0.92),
+            white(0.19),
+            12.0 * s,
+        )
+    }
 }
 
 /// The settings panel: #080809E8 on #FFFFFF30, radius 16.
 pub fn panel(s: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| rounded(Color::from_rgba8(0x08, 0x08, 0x09, 0.94), white(0.19), 16.0 * s)
+    move |_| {
+        rounded(
+            Color::from_rgba8(0x08, 0x08, 0x09, 0.94),
+            white(0.19),
+            16.0 * s,
+        )
+    }
 }
 
 /// The countdown card: thinner glass than the working panels.
 pub fn glass_card(s: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| rounded(Color::from_rgba8(0x0A, 0x0A, 0x0E, 0.72), white(0.22), 18.0 * s)
+    move |_| {
+        rounded(
+            Color::from_rgba8(0x0A, 0x0A, 0x0E, 0.72),
+            white(0.22),
+            18.0 * s,
+        )
+    }
 }
 
 /// Recording badge / timer chip: red-tinted glass.
@@ -290,7 +307,11 @@ pub fn select(s: f32, active: bool) -> impl Fn(&Theme, pick_list::Status) -> pic
             pick_list::Status::Hovered | pick_list::Status::Opened { .. }
         );
         let (fill, line, text) = if active {
-            (accent(if hover { 0.25 } else { 0.14 }), accent(0.33), accent_color())
+            (
+                accent(if hover { 0.25 } else { 0.14 }),
+                accent(0.33),
+                accent_color(),
+            )
         } else {
             (white(if hover { 0.16 } else { 0.08 }), white(0.13), TEXT)
         };
