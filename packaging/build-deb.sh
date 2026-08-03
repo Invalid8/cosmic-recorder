@@ -70,6 +70,7 @@ License: OFL-1.1 and ISC
  Open Font License 1.1; the Lucide icon font is licensed under the ISC
  license.
 EOF
+chmod 644 "$stage/usr/share/doc/cosmic-recorder/copyright"
 
 # Depends is hand-written rather than computed: there is no dpkg-shlibdeps
 # step here, and the encoder rows are deliberately alternatives — the recorder
@@ -139,4 +140,4 @@ echo
 echo "dist/$pkg.deb"
 dpkg-deb --info "dist/$pkg.deb" | sed -n '/^ Package/,$p'
 echo
-dpkg-deb --contents "dist/$pkg.deb" | awk '{print $6, $7, $5" bytes"}'
+dpkg-deb --contents "dist/$pkg.deb" | awk '{print $6, $3" bytes"}'
