@@ -234,22 +234,33 @@ encoder, then `vaapih264enc`, then low-power VA, then NVENC/QSV; x264 and
 OpenH264 are the last two rungs. Balanced puts low-power VA first for a
 lighter GPU load.
 
-`vaapih264enc` is in the ladder despite being the older plugin, because on
-Intel hardware where the newer `va` plugin ships only the low-power encoder it
-is the only one offering a real bitrate mode. Verified on UHD 620: `vah264lpenc`
-exposes `rate-control` with exactly one value, `cqp`, while `vaapih264enc`
-offers `cqp cbr vbr vbr_constrained icq qvbr`.
+`vaapih264enc` is in the ladder despite being the older plugin because on Intel
+hardware where the newer `va` plugin ships only the low-power encoder, it is a
+second hardware option — and a more responsive one. Measured on UHD 620 with a
+noise pattern, `vaapih264enc` moves from 75 MB at QP 18 to 46 MB at QP 30, while
+`vah264lpenc` barely moves (51 MB to 49 MB): the low-power engine largely
+ignores the quantizer it is given.
 
 Each implementation has different controls, so the recorder does not send one
 generic property list to all of them:
 
-- **VA encoders** (`vah264enc`, `vaapih264enc`, `vah264lpenc`) ask for CBR and
-  fall back to CQP when the driver has nothing else. This is a runtime probe,
-  not a per-element assumption: which modes exist depends on the driver, not
-  the element name. Under CBR the pixels-per-second bitrate applies; under CQP
-  `bitrate` and `max-qp` are both ignored and quality comes entirely from
-  `qpi`/`qpp`/`qpb`, which is why those are set. Without them every profile
-  would encode identically on low-power Intel hardware.
+- **VA encoders** (`vah264enc`, `vaapih264enc`, `vah264lpenc`) always use
+  **constant QP**, and the bitrate is not sent to them at all.
+
+  This is deliberate and was arrived at the hard way. `vah264lpenc` exposes
+  `rate-control` with exactly one value, `cqp`, and rejects anything else
+  outright. `vaapih264enc` is worse: its enum advertises `cbr`, `vbr`,
+  `vbr_constrained`, `icq` and `qvbr`, it *accepts* every one of them as a
+  property — and then every one fails at runtime on UHD 620 with
+  `not-negotiated`. Only `cqp` encodes.
+
+  **A property that sets cleanly is not evidence the driver implements the
+  mode.** There is no way to find out short of running the pipeline, and the
+  only pipeline available is the user's actual recording. So the recorder does
+  not gamble: CQP everywhere, with `qpi`/`qpp`/`qpb` on the `va` plugin and
+  `init-qp`/`qp-ip`/`qp-ib` on the older `vaapi` one. Constant quality is the
+  better fit for screen capture regardless — there is no bitrate budget to
+  meet, only a picture to keep readable.
 - `x264enc` uses constant-quality mode at Q23/Q20/Q17 for
   Balanced/High/Maximum. **No bitrate is set**: x264 ignores it under
   `pass=qual`. `zerolatency` prevents live-pipeline stalls while progressively

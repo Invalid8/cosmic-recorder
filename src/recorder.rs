@@ -144,6 +144,26 @@ impl RecordingProfile {
         }
     }
 
+    /// AAC bitrate in bit/s. Screen recordings carry speech and UI sound
+    /// rather than music, so these sit below what a music encoder would want.
+    fn aac_bitrate(self) -> u32 {
+        match self {
+            Self::Balanced => 128_000,
+            Self::High => 192_000,
+            Self::Maximum => 256_000,
+        }
+    }
+
+    /// `audioresample` filter quality, 0-10. Only does work when the source is
+    /// not already at 48 kHz, so the higher settings are close to free.
+    fn resample_quality(self) -> u32 {
+        match self {
+            Self::Balanced => 4,
+            Self::High => 8,
+            Self::Maximum => 10,
+        }
+    }
+
     fn x264_quantizer(self) -> u32 {
         match self {
             Self::Balanced => 23,
@@ -406,7 +426,7 @@ fn video_encoder(
     bitrate_kbps: u32,
     profile: RecordingProfile,
     framerate: u32,
-) -> Result<(gst::Element, &'static str)> {
+) -> Result<(gst::Element, &'static str, String)> {
     for &name in encoder_order(profile) {
         let Ok(encoder) = gst::ElementFactory::make(name).build() else {
             continue;
@@ -459,30 +479,36 @@ fn video_encoder(
                 try_arg(&encoder, "key-int-max", &(framerate * 4).to_string());
             }
             "vah264enc" | "vah264lpenc" | "vaapih264enc" => {
-                // Which rate-control modes exist depends on the driver, not on
-                // the element name: the low-power engine is frequently CQP-only.
-                // Ask for a bitrate mode and fall back to constant QP.
-                if set_arg(&encoder, "rate-control", "cbr") {
-                    try_arg(&encoder, "bitrate", &bitrate_kbps.to_string());
-                    try_arg(&encoder, "max-qp", &profile.max_qp().to_string());
-                } else {
-                    // In CQP mode `bitrate` and `max-qp` are ignored, and the
-                    // per-frame quantizers are the only quality control left.
-                    // Without these, every profile encodes identically.
-                    try_arg(&encoder, "rate-control", "cqp");
-                    let qp = profile.va_qp();
-                    try_arg(&encoder, "qpi", &qp.to_string());
-                    try_arg(&encoder, "qpp", &(qp + 2).to_string());
-                    try_arg(&encoder, "qpb", &(qp + 4).to_string());
-                }
-                // The `va` plugin and the older `vaapi` one spell these
-                // differently; the absent name is simply skipped.
+                // Constant QP, deliberately, even where the enum offers more.
+                //
+                // A `rate-control` value that sets cleanly is no evidence the
+                // driver implements it. `vaapih264enc` advertises and accepts
+                // cbr, vbr, icq and qvbr; on Intel UHD 620 every one of them
+                // then fails at runtime, and only cqp encodes. The only way to
+                // find that out is to fail a recording the user already
+                // started, so the pipeline does not gamble.
+                //
+                // Constant quality suits screen capture anyway: there is no
+                // bitrate budget to hit, only a picture to keep readable.
+                try_arg(&encoder, "rate-control", "cqp");
+                let qp = profile.va_qp();
+                // The I-frame quantizer: `va` calls it qpi, `vaapi` init-qp.
+                try_arg(&encoder, "qpi", &qp.to_string());
+                try_arg(&encoder, "init-qp", &qp.to_string());
+                // `va` sets P and B frames absolutely; `vaapi` as a delta.
+                try_arg(&encoder, "qpp", &(qp + 2).to_string());
+                try_arg(&encoder, "qpb", &(qp + 4).to_string());
+                try_arg(&encoder, "qp-ip", "2");
+                try_arg(&encoder, "qp-ib", "4");
+                // Speed/quality balance and keyframe interval: the two plugins
+                // spell both differently, so offer both names.
                 try_arg(&encoder, "target-usage", &profile.target_usage().to_string());
                 try_arg(&encoder, "quality-level", &profile.target_usage().to_string());
                 try_arg(&encoder, "key-int-max", &(framerate * 4).to_string());
                 try_arg(&encoder, "keyframe-period", &(framerate * 4).to_string());
                 try_arg(&encoder, "cabac", "true");
                 try_arg(&encoder, "dct8x8", "true");
+                return Ok((encoder, name, format!("cqp qp={qp}")));
             }
             _ => {
                 try_arg(&encoder, "bitrate", &bitrate_kbps.to_string());
@@ -490,7 +516,7 @@ fn video_encoder(
                 try_arg(&encoder, "gop-size", &(framerate * 4).to_string());
             }
         }
-        return Ok((encoder, name));
+        return Ok((encoder, name, format!("{bitrate_kbps} kbit/s")));
     }
     bail!(
         "no H.264 encoder found in the GStreamer registry — install one of: {}",
@@ -498,10 +524,11 @@ fn video_encoder(
     )
 }
 
-fn audio_encoder() -> Result<gst::Element> {
+fn audio_encoder(profile: RecordingProfile) -> Result<gst::Element> {
     for name in AUDIO_ENCODERS {
         if let Ok(encoder) = gst::ElementFactory::make(name).build() {
-            try_arg(&encoder, "bitrate", "192000");
+            // Every AAC encoder here counts bitrate in bit/s.
+            try_arg(&encoder, "bitrate", &profile.aac_bitrate().to_string());
             return Ok(encoder);
         }
     }
@@ -686,7 +713,9 @@ struct Recording {
     encoder_name: &'static str,
     video_size: (u32, u32),
     framerate: u32,
-    bitrate_kbps: u32,
+    /// How the rate is actually controlled — "cqp qp=22" or "16174 kbit/s".
+    /// Not always a bitrate: VA encoders here run at constant quality.
+    rate_summary: String,
     profile: RecordingProfile,
     /// `pulsesrc` for the microphone, when there is one — for live mute.
     mic: Option<gst::Element>,
@@ -875,7 +904,7 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
     let frames = Arc::new(AtomicU64::new(0));
     let video_valve = valve_with_offset(&pause_offset, Some(frames.clone()))?;
     let bitrate_kbps = bitrate_for(sized.0, sized.1, framerate, config.profile);
-    let (encoder, encoder_name) = video_encoder(bitrate_kbps, config.profile, framerate)?;
+    let (encoder, encoder_name, rate_summary) = video_encoder(bitrate_kbps, config.profile, framerate)?;
     let parse = make("h264parse")?;
     let mux_queue = queue(0, 2_000_000_000)?;
     video.extend([video_valve.clone(), encoder]);
@@ -888,6 +917,12 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
 
     // ── muxer and sink ───────────────────────────────────────────────────
     let mux = make("mp4mux")?;
+    // Without this the moov atom is written last, so a player has to read to
+    // the end of the file before it can start or seek — painful for a
+    // multi-gigabyte screen recording, and worse over a network share. The
+    // cost is one rewrite pass through a temporary file when the recording
+    // stops, which happens after the UI has already reported completion.
+    try_arg(&mux, "faststart", "true");
     let sink = make("filesink")?;
     // Passed as a typed value — no quoting, so a path with spaces is fine.
     sink.set_property("location", output.to_string_lossy().as_ref());
@@ -908,7 +943,7 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
                 Some(device) => device.clone(),
                 None => default_device(false)?,
             };
-            let source = audio_source(&device)?;
+            let source = audio_source(&device, config.profile)?;
             mic_source = Some(source[0].clone());
             sources.push(source);
         }
@@ -917,7 +952,7 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
                 Some(device) => device.clone(),
                 None => default_device(true)?,
             };
-            sources.push(audio_source(&device)?);
+            sources.push(audio_source(&device, config.profile)?);
         }
 
         // Two sources are blended through audiomixer, which resamples and
@@ -936,7 +971,7 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
         };
 
         let audio_valve = valve_with_offset(&pause_offset, None)?;
-        let encoder = audio_encoder()?;
+        let encoder = audio_encoder(config.profile)?;
         let parse = make("aacparse")?;
         let queue_out = queue(0, 2_000_000_000)?;
         let tail = [audio_valve.clone(), encoder, parse, queue_out];
@@ -1001,7 +1036,7 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
         encoder_name,
         video_size: sized,
         framerate,
-        bitrate_kbps,
+        rate_summary,
         profile: config.profile,
         mic: mic_source,
         valves,
@@ -1011,8 +1046,8 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
     })
 }
 
-/// `pulsesrc → queue → audioconvert → audioresample`, as a linkable chain.
-fn audio_source(device: &str) -> Result<Vec<gst::Element>> {
+/// `pulsesrc → queue → audioconvert → audioresample → caps`, as a linkable chain.
+fn audio_source(device: &str, profile: RecordingProfile) -> Result<Vec<gst::Element>> {
     let source = make("pulsesrc")?;
     // Passed as a typed value, so device names are never re-parsed.
     source.set_property("device", device);
@@ -1025,12 +1060,29 @@ fn audio_source(device: &str) -> Result<Vec<gst::Element>> {
     // explicitly each time overrides the remembered value.
     source.set_property("mute", false);
     source.set_property("volume", 1.0f64);
+    let resample = make("audioresample")?;
+    try_arg(&resample, "quality", &profile.resample_quality().to_string());
+
+    // Pin the format every branch hands downstream. audiomixer refuses to mix
+    // inputs whose caps differ, and a mono microphone alongside a stereo
+    // monitor is the normal case rather than an edge one — without this the
+    // mix depends on which branch negotiates first.
+    let caps = make("capsfilter")?;
+    caps.set_property(
+        "caps",
+        gst::Caps::builder("audio/x-raw")
+            .field("rate", 48_000i32)
+            .field("channels", 2i32)
+            .build(),
+    );
+
     Ok(vec![
         source,
         // Raw audio is cheap, so cap this one by time rather than count.
         queue(0, 2_000_000_000)?,
         make("audioconvert")?,
-        make("audioresample")?,
+        resample,
+        caps,
     ])
 }
 
@@ -1055,13 +1107,13 @@ pub async fn record(
     };
 
     eprintln!(
-        "cosmic-recorder: encoder={} profile={} output={}x{}@{} target={} kbit/s",
+        "cosmic-recorder: encoder={} profile={} output={}x{}@{} rate={}",
         recording.encoder_name,
         recording.profile.label(),
         recording.video_size.0,
         recording.video_size.1,
         recording.framerate,
-        recording.bitrate_kbps,
+        recording.rate_summary,
     );
 
     if let Err(e) = recording
@@ -1355,6 +1407,55 @@ mod tests {
         assert!(set_arg(&scale, "method", "lanczos"));
     }
 
+    /// Constructing an encoder proves nothing: `vaapih264enc` accepts
+    /// `rate-control=cbr` and only then fails, at the point where a user's
+    /// recording would die. Every profile has to survive real frames.
+    #[test]
+    fn every_profile_actually_encodes() {
+        if gst::init().is_err() {
+            return;
+        }
+        for profile in [
+            RecordingProfile::Balanced,
+            RecordingProfile::High,
+            RecordingProfile::Maximum,
+        ] {
+            let Ok((encoder, name, rate)) = video_encoder(8_000, profile, 30) else {
+                continue; // no encoder installed at all
+            };
+            let pipeline = gst::Pipeline::new();
+            let src = make("videotestsrc").unwrap();
+            src.set_property("num-buffers", 12i32);
+            let convert = make("videoconvert").unwrap();
+            let caps = make("capsfilter").unwrap();
+            caps.set_property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", 640i32)
+                    .field("height", 360i32)
+                    .field("framerate", gst::Fraction::new(30, 1))
+                    .build(),
+            );
+            let sink = make("fakesink").unwrap();
+            let chain = [&src, &convert, &caps, &encoder, &sink];
+            pipeline.add_many(chain).unwrap();
+            gst::Element::link_many(chain).unwrap();
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let outcome = pipeline.bus().unwrap().timed_pop_filtered(
+                gst::ClockTime::from_seconds(30),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            let _ = pipeline.set_state(gst::State::Null);
+            match outcome {
+                Some(message) if message.type_() == gst::MessageType::Error => {
+                    panic!("{profile:?} chose {name} ({rate}), which then failed: {message:?}")
+                }
+                None => panic!("{profile:?} chose {name} ({rate}), which produced nothing"),
+                Some(_) => {}
+            }
+        }
+    }
+
     /// High Profile is requested downstream, so an encoder that cannot produce
     /// it must be detected rather than handed caps it will refuse.
     #[test]
@@ -1405,7 +1506,7 @@ mod tests {
             RecordingProfile::High,
             RecordingProfile::Maximum,
         ] {
-            let (_, name) = video_encoder(16_000, profile, 60).unwrap();
+            let (_, name, _) = video_encoder(16_000, profile, 60).unwrap();
             assert!(
                 HARDWARE.contains(&name),
                 "{profile:?} chose software {name} while hardware was available"
@@ -1427,7 +1528,7 @@ mod tests {
             RecordingProfile::High,
             RecordingProfile::Maximum,
         ] {
-            let (_, name) = video_encoder(16_000, profile, 60).unwrap();
+            let (_, name, _) = video_encoder(16_000, profile, 60).unwrap();
             assert!(VIDEO_ENCODERS.contains(&name));
         }
     }
