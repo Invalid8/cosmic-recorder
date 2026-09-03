@@ -371,6 +371,35 @@ fn try_arg(element: &gst::Element, name: &str, value: &str) {
     let _ = set_arg(element, name, value);
 }
 
+/// The H.264 profile the pipeline prefers: High keeps CABAC and 8x8 transforms
+/// available instead of a fallback to constrained-baseline.
+fn high_profile_caps() -> gst::Caps {
+    gst::Caps::builder("video/x-h264")
+        .field("profile", "high")
+        .build()
+}
+
+/// Whether this encoder can actually produce High Profile.
+///
+/// Asking for it downstream of one that cannot is a **negotiation failure**,
+/// not a quiet downgrade — the recording would not start at all. Every encoder
+/// in the ladder advertises High on this machine, but the fallback chain exists
+/// precisely because other machines differ, so the request is only made where
+/// the factory says it is possible.
+fn advertises_high_profile(name: &str) -> bool {
+    let Some(factory) = gst::ElementFactory::find(name) else {
+        return false;
+    };
+    let wanted = high_profile_caps();
+    factory
+        .static_pad_templates()
+        .iter()
+        .any(|template| {
+            template.direction() == gst::PadDirection::Src
+                && template.caps().can_intersect(&wanted)
+        })
+}
+
 /// First usable encoder in the profile's preference order, configured through
 /// properties that actually belong to that implementation.
 fn video_encoder(
@@ -847,16 +876,15 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
     let video_valve = valve_with_offset(&pause_offset, Some(frames.clone()))?;
     let bitrate_kbps = bitrate_for(sized.0, sized.1, framerate, config.profile);
     let (encoder, encoder_name) = video_encoder(bitrate_kbps, config.profile, framerate)?;
-    let encoded_caps = make("capsfilter")?;
-    encoded_caps.set_property(
-        "caps",
-        gst::Caps::builder("video/x-h264")
-            .field("profile", "high")
-            .build(),
-    );
     let parse = make("h264parse")?;
     let mux_queue = queue(0, 2_000_000_000)?;
-    video.extend([video_valve.clone(), encoder, encoded_caps, parse, mux_queue]);
+    video.extend([video_valve.clone(), encoder]);
+    if advertises_high_profile(encoder_name) {
+        let encoded_caps = make("capsfilter")?;
+        encoded_caps.set_property("caps", high_profile_caps());
+        video.push(encoded_caps);
+    }
+    video.extend([parse, mux_queue]);
 
     // ── muxer and sink ───────────────────────────────────────────────────
     let mux = make("mp4mux")?;
@@ -1325,6 +1353,33 @@ mod tests {
         assert!(!set_arg(&scale, "method", "not-a-scaling-method"));
         assert!(!set_arg(&scale, "no-such-property-exists", "1"));
         assert!(set_arg(&scale, "method", "lanczos"));
+    }
+
+    /// High Profile is requested downstream, so an encoder that cannot produce
+    /// it must be detected rather than handed caps it will refuse.
+    #[test]
+    fn high_profile_is_only_requested_where_it_is_supported() {
+        if gst::init().is_err() {
+            return;
+        }
+        for name in VIDEO_ENCODERS {
+            if gst::ElementFactory::find(name).is_none() {
+                continue;
+            }
+            // Whatever the answer, it must match what the factory advertises.
+            let advertised = gst::ElementFactory::find(name)
+                .unwrap()
+                .static_pad_templates()
+                .iter()
+                .any(|t| {
+                    t.direction() == gst::PadDirection::Src
+                        && t.caps().can_intersect(&high_profile_caps())
+                });
+            assert_eq!(advertises_high_profile(name), advertised, "{name}");
+        }
+        // An element that emits no H.264 at all must never be asked for it.
+        assert!(!advertises_high_profile("videoscale"));
+        assert!(!advertises_high_profile("no-such-element-anywhere"));
     }
 
     /// Software encoding competes for CPU with whatever is on screen, so it

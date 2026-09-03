@@ -273,11 +273,14 @@ The same property indirection covers the `va` and `vaapi` plugins spelling
 things differently — `key-int-max` vs `keyframe-period`, `target-usage` vs
 `quality-level`. Both names are offered; the absent one is skipped.
 
-A downstream H.264 caps filter requests High Profile from every encoder. This
-keeps CABAC and 8×8 transforms available instead of letting an encoder silently
-fall back to the less efficient constrained-baseline profile. Verified against
-`vah264lpenc` and `openh264enc`, both of which advertise High in their src caps;
-it is a hard negotiation failure on any encoder that does not.
+A downstream H.264 caps filter requests High Profile, which keeps CABAC and 8×8
+transforms available instead of letting an encoder fall back to the less
+efficient constrained-baseline profile. **It is added only where the encoder's
+factory advertises High in its src pad template**, because asking for a profile
+an encoder cannot produce is a negotiation failure — the recording does not
+start at all — rather than a quiet downgrade. Every encoder in the ladder
+advertises High on the development machine; the check exists because the
+fallback chain is there precisely for machines that differ.
 
 Bitrate is calculated from `width × height × fps × bits-per-pixel`, then
 clamped per profile. That preserves approximately constant bit allocation per

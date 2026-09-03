@@ -28,6 +28,9 @@ All notable changes to this project are documented here. The format follows
   competed for CPU with whatever was being recorded.
 - `sharpen` is no longer set alongside Catmull-Rom scaling, where `videoscale`
   ignores it, nor `bitrate` on x264 under constant quality, where x264 does.
+- High Profile is now requested only from encoders that advertise it. Asking an
+  encoder for a profile it cannot produce fails negotiation outright, so on such
+  hardware no recording would have started.
 
 ### Changed
 
