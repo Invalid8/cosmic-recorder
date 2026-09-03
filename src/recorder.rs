@@ -133,6 +133,17 @@ impl RecordingProfile {
         }
     }
 
+    /// Per-frame quantizer for VA encoders that offer nothing but constant
+    /// QP. `max_qp` does not apply in that mode — these values are the only
+    /// quality control the driver exposes.
+    fn va_qp(self) -> u32 {
+        match self {
+            Self::Balanced => 26,
+            Self::High => 22,
+            Self::Maximum => 18,
+        }
+    }
+
     fn x264_quantizer(self) -> u32 {
         match self {
             Self::Balanced => 23,
@@ -301,10 +312,32 @@ const NO_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// Smaller than any real mp4 (ftyp + moov + mdat + a frame).
 const MIN_USABLE_OUTPUT: u64 = 1024;
 
-/// Candidate H.264 encoders. Quality profiles reorder the first three; the
-/// broadly available OpenH264 implementation remains the final fallback.
-const VIDEO_ENCODERS: &[&str] = &["vah264enc", "x264enc", "vah264lpenc", "openh264enc"];
-const BALANCED_VIDEO_ENCODERS: &[&str] = &["vah264lpenc", "vah264enc", "x264enc", "openh264enc"];
+/// Candidate H.264 encoders, **hardware first**. Software encoding competes
+/// for CPU with whatever is being recorded, so x264 is a fallback rather than
+/// a quality preference; OpenH264 ships with `plugins-bad` and is the floor.
+///
+/// `vaapih264enc` matters more than its age suggests: on Intel machines where
+/// the newer `va` plugin only provides the low-power encoder, it is the only
+/// one offering a real bitrate mode.
+const VIDEO_ENCODERS: &[&str] = &[
+    "vah264enc",
+    "vaapih264enc",
+    "vah264lpenc",
+    "nvh264enc",
+    "qsvh264enc",
+    "x264enc",
+    "openh264enc",
+];
+/// Balanced prefers the low-power engine: less GPU time, slightly softer output.
+const BALANCED_VIDEO_ENCODERS: &[&str] = &[
+    "vah264lpenc",
+    "vaapih264enc",
+    "vah264enc",
+    "nvh264enc",
+    "qsvh264enc",
+    "x264enc",
+    "openh264enc",
+];
 const AUDIO_ENCODERS: &[&str] = &["fdkaacenc", "avenc_aac", "voaacenc"];
 
 fn encoder_order(profile: RecordingProfile) -> &'static [&'static str] {
@@ -314,12 +347,28 @@ fn encoder_order(profile: RecordingProfile) -> &'static [&'static str] {
     }
 }
 
-/// Encoders disagree on which properties exist and their GObject types;
-/// string form parses them all, and an absent one is skipped.
-fn set_arg(element: &gst::Element, name: &str, value: &str) {
-    if element.has_property(name, None) {
-        element.set_property_from_str(name, value);
-    }
+/// Sets a property from its string form. Returns whether it took.
+///
+/// Encoders disagree on which properties exist *and* on which values their
+/// enums accept: `vah264lpenc` exposes `rate-control` but offers only `cqp`
+/// on Intel low-power hardware. `set_property_from_str` **panics** on a value
+/// it cannot parse, which would kill the recorder as a recording starts, so
+/// the value is checked against the property's own type first.
+#[must_use = "a property that did not apply usually needs a fallback"]
+fn set_arg(element: &gst::Element, name: &str, value: &str) -> bool {
+    let Some(pspec) = element.find_property(name) else {
+        return false;
+    };
+    let Ok(parsed) = gst::glib::Value::deserialize(value, pspec.value_type()) else {
+        return false;
+    };
+    element.set_property_from_value(name, &parsed);
+    true
+}
+
+/// `set_arg` where there is nothing to fall back to.
+fn try_arg(element: &gst::Element, name: &str, value: &str) {
+    let _ = set_arg(element, name, value);
 }
 
 /// First usable encoder in the profile's preference order, configured through
@@ -335,11 +384,11 @@ fn video_encoder(
         };
         match name {
             "openh264enc" => {
-                set_arg(&encoder, "rate-control", "bitrate");
-                set_arg(&encoder, "bitrate", &(bitrate_kbps * 1000).to_string());
-                set_arg(&encoder, "max-bitrate", &(bitrate_kbps * 1000).to_string());
-                set_arg(&encoder, "usage-type", "screen");
-                set_arg(
+                try_arg(&encoder, "rate-control", "bitrate");
+                try_arg(&encoder, "bitrate", &(bitrate_kbps * 1000).to_string());
+                try_arg(&encoder, "max-bitrate", &(bitrate_kbps * 1000).to_string());
+                try_arg(&encoder, "usage-type", "screen");
+                try_arg(
                     &encoder,
                     "complexity",
                     if profile == RecordingProfile::Balanced {
@@ -348,28 +397,28 @@ fn video_encoder(
                         "high"
                     },
                 );
-                set_arg(&encoder, "qp-max", &profile.max_qp().to_string());
-                set_arg(&encoder, "gop-size", &(framerate * 4).to_string());
-                set_arg(&encoder, "enable-frame-skip", "false");
+                try_arg(&encoder, "qp-max", &profile.max_qp().to_string());
+                try_arg(&encoder, "gop-size", &(framerate * 4).to_string());
+                try_arg(&encoder, "enable-frame-skip", "false");
                 // OpenH264 otherwise stays effectively single-threaded. Four
                 // auto-sized slices roughly doubles throughput on 1080p60
                 // without creating an excessive number of slice boundaries.
                 let threads = std::thread::available_parallelism()
                     .map(|count| count.get().min(4))
                     .unwrap_or(1);
-                set_arg(&encoder, "multi-thread", &threads.to_string());
+                try_arg(&encoder, "multi-thread", &threads.to_string());
                 if threads > 1 {
-                    set_arg(&encoder, "slice-mode", "auto");
+                    try_arg(&encoder, "slice-mode", "auto");
                 }
             }
             "x264enc" => {
                 // Constant quality is a better promise for recordings than an
                 // average bitrate that the encoder is free to undershoot.
-                set_arg(&encoder, "pass", "qual");
-                set_arg(&encoder, "quantizer", &profile.x264_quantizer().to_string());
-                set_arg(&encoder, "bitrate", &bitrate_kbps.to_string());
-                set_arg(&encoder, "tune", "zerolatency");
-                set_arg(
+                try_arg(&encoder, "pass", "qual");
+                try_arg(&encoder, "quantizer", &profile.x264_quantizer().to_string());
+                // No `bitrate` here: x264 ignores it under `pass=qual`.
+                try_arg(&encoder, "tune", "zerolatency");
+                try_arg(
                     &encoder,
                     "speed-preset",
                     match profile {
@@ -378,27 +427,38 @@ fn video_encoder(
                         RecordingProfile::Maximum => "fast",
                     },
                 );
-                set_arg(&encoder, "key-int-max", &(framerate * 4).to_string());
+                try_arg(&encoder, "key-int-max", &(framerate * 4).to_string());
             }
-            "vah264enc" | "vah264lpenc" => {
-                // VA defaults to CBR today, but make that explicit: bitrate is
-                // ignored in CQP mode. Lower target-usage values spend more GPU
-                // time on compression quality.
-                set_arg(&encoder, "rate-control", "cbr");
-                set_arg(&encoder, "bitrate", &bitrate_kbps.to_string());
-                set_arg(
-                    &encoder,
-                    "target-usage",
-                    &profile.target_usage().to_string(),
-                );
-                set_arg(&encoder, "max-qp", &profile.max_qp().to_string());
-                set_arg(&encoder, "key-int-max", &(framerate * 4).to_string());
-                set_arg(&encoder, "cabac", "true");
-                set_arg(&encoder, "dct8x8", "true");
+            "vah264enc" | "vah264lpenc" | "vaapih264enc" => {
+                // Which rate-control modes exist depends on the driver, not on
+                // the element name: the low-power engine is frequently CQP-only.
+                // Ask for a bitrate mode and fall back to constant QP.
+                if set_arg(&encoder, "rate-control", "cbr") {
+                    try_arg(&encoder, "bitrate", &bitrate_kbps.to_string());
+                    try_arg(&encoder, "max-qp", &profile.max_qp().to_string());
+                } else {
+                    // In CQP mode `bitrate` and `max-qp` are ignored, and the
+                    // per-frame quantizers are the only quality control left.
+                    // Without these, every profile encodes identically.
+                    try_arg(&encoder, "rate-control", "cqp");
+                    let qp = profile.va_qp();
+                    try_arg(&encoder, "qpi", &qp.to_string());
+                    try_arg(&encoder, "qpp", &(qp + 2).to_string());
+                    try_arg(&encoder, "qpb", &(qp + 4).to_string());
+                }
+                // The `va` plugin and the older `vaapi` one spell these
+                // differently; the absent name is simply skipped.
+                try_arg(&encoder, "target-usage", &profile.target_usage().to_string());
+                try_arg(&encoder, "quality-level", &profile.target_usage().to_string());
+                try_arg(&encoder, "key-int-max", &(framerate * 4).to_string());
+                try_arg(&encoder, "keyframe-period", &(framerate * 4).to_string());
+                try_arg(&encoder, "cabac", "true");
+                try_arg(&encoder, "dct8x8", "true");
             }
             _ => {
-                set_arg(&encoder, "bitrate", &bitrate_kbps.to_string());
-                set_arg(&encoder, "key-int-max", &(framerate * 4).to_string());
+                try_arg(&encoder, "bitrate", &bitrate_kbps.to_string());
+                try_arg(&encoder, "key-int-max", &(framerate * 4).to_string());
+                try_arg(&encoder, "gop-size", &(framerate * 4).to_string());
             }
         }
         return Ok((encoder, name));
@@ -412,7 +472,7 @@ fn video_encoder(
 fn audio_encoder() -> Result<gst::Element> {
     for name in AUDIO_ENCODERS {
         if let Ok(encoder) = gst::ElementFactory::make(name).build() {
-            set_arg(&encoder, "bitrate", "192000");
+            try_arg(&encoder, "bitrate", "192000");
             return Ok(encoder);
         }
     }
@@ -756,15 +816,16 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
         let scale = make("videoscale")?;
         scale.set_property("n-threads", 0u32);
         match config.profile {
-            RecordingProfile::Balanced => set_arg(&scale, "method", "bilinear"),
+            RecordingProfile::Balanced => try_arg(&scale, "method", "bilinear"),
             RecordingProfile::High => {
-                set_arg(&scale, "method", "catrom");
-                set_arg(&scale, "sharpen", "0.08");
+                // No `sharpen`: videoscale applies it only in the lanczos/sinc
+                // family, so with catrom it is silently inert.
+                try_arg(&scale, "method", "catrom");
             }
             RecordingProfile::Maximum => {
-                set_arg(&scale, "method", "lanczos");
-                set_arg(&scale, "gamma-decode", "true");
-                set_arg(&scale, "sharpen", "0.12");
+                try_arg(&scale, "method", "lanczos");
+                try_arg(&scale, "gamma-decode", "true");
+                try_arg(&scale, "sharpen", "0.12");
             }
         }
         // videoscale alone does nothing: it needs a downstream caps filter
@@ -1250,6 +1311,53 @@ mod tests {
         assert_eq!(config.framerate, FrameRate::Fps60);
     }
 
+    /// The bug this guards: `set_property_from_str` panics on a value the
+    /// driver's enum does not contain, so a rejected string used to take the
+    /// recorder down as a recording started.
+    #[test]
+    fn a_rejected_property_value_is_reported_not_fatal() {
+        if gst::init().is_err() {
+            return;
+        }
+        let Ok(scale) = gst::ElementFactory::make("videoscale").build() else {
+            return;
+        };
+        assert!(!set_arg(&scale, "method", "not-a-scaling-method"));
+        assert!(!set_arg(&scale, "no-such-property-exists", "1"));
+        assert!(set_arg(&scale, "method", "lanczos"));
+    }
+
+    /// Software encoding competes for CPU with whatever is on screen, so it
+    /// must never be chosen while a hardware encoder is installed.
+    #[test]
+    fn hardware_encoders_outrank_software_ones() {
+        const HARDWARE: &[&str] = &[
+            "vah264enc",
+            "vaapih264enc",
+            "vah264lpenc",
+            "nvh264enc",
+            "qsvh264enc",
+        ];
+        if gst::init().is_err()
+            || !HARDWARE
+                .iter()
+                .any(|name| gst::ElementFactory::find(name).is_some())
+        {
+            return;
+        }
+        for profile in [
+            RecordingProfile::Balanced,
+            RecordingProfile::High,
+            RecordingProfile::Maximum,
+        ] {
+            let (_, name) = video_encoder(16_000, profile, 60).unwrap();
+            assert!(
+                HARDWARE.contains(&name),
+                "{profile:?} chose software {name} while hardware was available"
+            );
+        }
+    }
+
     #[test]
     fn installed_encoder_accepts_every_profile() {
         if gst::init().is_err()
@@ -1269,3 +1377,4 @@ mod tests {
         }
     }
 }
+

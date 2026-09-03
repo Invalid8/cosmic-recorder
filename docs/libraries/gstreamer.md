@@ -43,7 +43,7 @@ pipewiresrc fd=<portal fd> path=<node id> do-timestamp=true
 | `videoconvert` | The portal stream format is negotiated by the compositor and is commonly `BGRx`/`BGRA` (RGBA here). H.264 encoders want `I420`/`NV12`. This does that conversion. `n-threads=0` means "use as many threads as there are cores". |
 | `videorate` + caps | Preserves wall-clock duration and provides the selected constant 30/60 fps output. See §4a. |
 | `videocrop` | Region recording. Takes **left/right/top/bottom insets**, not an x/y/w/h rectangle — see §4. |
-| `videoscale` + a caps filter | The resolution cap. High uses Catmull-Rom and Maximum uses gamma-aware Lanczos scaling; `videoscale` still needs downstream size caps to do work. |
+| `videoscale` + a caps filter | The resolution cap. High uses Catmull-Rom, Maximum gamma-aware Lanczos with sharpening; `videoscale` still needs downstream size caps to do work. Note `sharpen` only applies to the lanczos/sinc family — setting it alongside `catrom` is inert, confirmed by byte-identical output at sharpen 0.0 and 1.0. |
 | `h264parse` / `aacparse` | Muxers need properly framed, parsed elementary streams with codec headers. Without these `mp4mux` often produces a file that plays in nothing but `ffplay`. |
 | `mp4mux` | The container. **Writes its header (the `moov` atom) only on EOS.** This single fact drives the entire stop path — see §3. |
 | `filesink` | Writes bytes. Nothing clever. |
@@ -226,28 +226,58 @@ does the shift.
 
 ## 6. Encoder selection
 
-The selected profile controls both encoder preference and encoder-specific
-settings. High and Maximum prefer normal VA-API, then x264, then low-power
-VA-API and OpenH264. Balanced puts low-power VA-API first.
+The order is **hardware first, always**. Software encoding competes for CPU
+with whatever is on screen, so putting x264 ahead of a hardware encoder makes
+the recorder stutter the very thing it is recording — on a 15 W laptop at
+1080p60 this is not subtle. High and Maximum prefer the full-feature VA
+encoder, then `vaapih264enc`, then low-power VA, then NVENC/QSV; x264 and
+OpenH264 are the last two rungs. Balanced puts low-power VA first for a
+lighter GPU load.
+
+`vaapih264enc` is in the ladder despite being the older plugin, because on
+Intel hardware where the newer `va` plugin ships only the low-power encoder it
+is the only one offering a real bitrate mode. Verified on UHD 620: `vah264lpenc`
+exposes `rate-control` with exactly one value, `cqp`, while `vaapih264enc`
+offers `cqp cbr vbr vbr_constrained icq qvbr`.
 
 Each implementation has different controls, so the recorder does not send one
 generic property list to all of them:
 
-- `vah264enc` / `vah264lpenc` use explicit CBR, a profile-dependent target
-  usage and maximum QP. This matters because their bitrate property has no
-  effect in CQP mode.
+- **VA encoders** (`vah264enc`, `vaapih264enc`, `vah264lpenc`) ask for CBR and
+  fall back to CQP when the driver has nothing else. This is a runtime probe,
+  not a per-element assumption: which modes exist depends on the driver, not
+  the element name. Under CBR the pixels-per-second bitrate applies; under CQP
+  `bitrate` and `max-qp` are both ignored and quality comes entirely from
+  `qpi`/`qpp`/`qpb`, which is why those are set. Without them every profile
+  would encode identically on low-power Intel hardware.
 - `x264enc` uses constant-quality mode at Q23/Q20/Q17 for
-  Balanced/High/Maximum. The bitrate derived from pixels per second is its
-  ceiling. `zerolatency` prevents live-pipeline stalls while progressively
+  Balanced/High/Maximum. **No bitrate is set**: x264 ignores it under
+  `pass=qual`. `zerolatency` prevents live-pipeline stalls while progressively
   slower presets spend more CPU on the higher profiles.
 - `openh264enc` uses screen-content mode, medium/high complexity, bitrate
   control and a profile-dependent maximum QP. Its bitrate is expressed in
   bit/s rather than kbit/s. Up to four auto-sized slices allow it to encode on
   multiple CPU threads instead of becoming a single-core bottleneck.
 
+**`set_arg` returns whether the value took, and never panics.** This is not
+defensive style, it is a crash fix: `set_property_from_str` panics on a value
+the property's enum does not contain, and an earlier revision sent
+`rate-control=cbr` to a CQP-only `vah264lpenc`, killing the recorder the moment
+a Balanced recording started. Checking that the property exists is not enough —
+the *value* has to be checked against the property's type too, because the same
+element name accepts different enum values on different drivers and GStreamer
+versions. Where a property is genuinely optional, `try_arg` discards the result
+explicitly.
+
+The same property indirection covers the `va` and `vaapi` plugins spelling
+things differently — `key-int-max` vs `keyframe-period`, `target-usage` vs
+`quality-level`. Both names are offered; the absent one is skipped.
+
 A downstream H.264 caps filter requests High Profile from every encoder. This
 keeps CABAC and 8×8 transforms available instead of letting an encoder silently
-fall back to the less efficient constrained-baseline profile.
+fall back to the less efficient constrained-baseline profile. Verified against
+`vah264lpenc` and `openh264enc`, both of which advertise High in their src caps;
+it is a hard negotiation failure on any encoder that does not.
 
 Bitrate is calculated from `width × height × fps × bits-per-pixel`, then
 clamped per profile. That preserves approximately constant bit allocation per

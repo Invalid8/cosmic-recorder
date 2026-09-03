@@ -15,11 +15,28 @@ All notable changes to this project are documented here. The format follows
 - Startup diagnostics report the chosen encoder, output geometry, frame rate,
   profile and target bitrate.
 
+### Fixed
+
+- Starting a Balanced recording could abort the recorder outright. Setting an
+  encoder property from a string panics when the driver's enum does not contain
+  that value, and `vah264lpenc` offers only constant-QP rate control on Intel
+  low-power hardware. Property values are now checked before being applied.
+- Recording profiles had no effect on VA-API encoders left in constant-QP mode,
+  where bitrate and maximum QP are both ignored. The per-frame quantizers are
+  now set from the profile.
+- Hardware encoders are no longer passed over in favour of software x264, which
+  competed for CPU with whatever was being recorded.
+- `sharpen` is no longer set alongside Catmull-Rom scaling, where `videoscale`
+  ignores it, nor `bitrate` on x264 under constant quality, where x264 does.
+
 ### Changed
 
 - H.264 encoders are tuned individually: quality-oriented VA-API settings,
   constant-quality x264, and screen-content OpenH264 settings replace the old
   generic property list. OpenH264 can use up to four encoding threads.
+- The encoder list gained `vaapih264enc`, `nvh264enc` and `qsvh264enc`. The
+  first matters on Intel machines where the newer `va` plugin ships only the
+  low-power encoder: it is the only one there offering a real bitrate mode.
 - Bitrate now scales with pixels per second and profile instead of the square
   root of frame size, preserving bits per pixel at higher resolutions and
   frame rates.
