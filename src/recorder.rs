@@ -971,10 +971,16 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
         };
 
         let audio_valve = valve_with_offset(&pause_offset, None)?;
+        // Pin the format again *after* the mixer. audiomixer negotiates its
+        // output with whatever is downstream, and an AAC encoder will happily
+        // take mono — so without this a mic-plus-system recording silently
+        // downmixes to one channel even though both inputs are stereo.
+        let mixed_caps = make("capsfilter")?;
+        mixed_caps.set_property("caps", audio_caps());
         let encoder = audio_encoder(config.profile)?;
         let parse = make("aacparse")?;
         let queue_out = queue(0, 2_000_000_000)?;
-        let tail = [audio_valve.clone(), encoder, parse, queue_out];
+        let tail = [audio_valve.clone(), mixed_caps, encoder, parse, queue_out];
         all.extend(tail.iter().cloned());
         valves.push(audio_valve);
 
@@ -1046,6 +1052,17 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
     })
 }
 
+/// What every audio branch carries. Defined once because it has to be applied
+/// twice: on each source, so audiomixer will accept them, and again after the
+/// mixer, whose output is otherwise negotiated down to whatever the encoder
+/// will tolerate.
+fn audio_caps() -> gst::Caps {
+    gst::Caps::builder("audio/x-raw")
+        .field("rate", 48_000i32)
+        .field("channels", 2i32)
+        .build()
+}
+
 /// `pulsesrc → queue → audioconvert → audioresample → caps`, as a linkable chain.
 fn audio_source(device: &str, profile: RecordingProfile) -> Result<Vec<gst::Element>> {
     let source = make("pulsesrc")?;
@@ -1068,13 +1085,7 @@ fn audio_source(device: &str, profile: RecordingProfile) -> Result<Vec<gst::Elem
     // monitor is the normal case rather than an edge one — without this the
     // mix depends on which branch negotiates first.
     let caps = make("capsfilter")?;
-    caps.set_property(
-        "caps",
-        gst::Caps::builder("audio/x-raw")
-            .field("rate", 48_000i32)
-            .field("channels", 2i32)
-            .build(),
-    );
+    caps.set_property("caps", audio_caps());
 
     Ok(vec![
         source,

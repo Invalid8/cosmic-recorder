@@ -51,6 +51,10 @@ All notable changes to this project are documented here. The format follows
   predictably.
 - `mp4mux` writes headers first (`faststart`), so a finished recording seeks
   and streams without reading to the end of the file.
+- Recording microphone and system audio together no longer downmixes to mono.
+  `audiomixer` negotiates its output with whatever is downstream, and the AAC
+  encoder accepts a single channel, so the format has to be pinned after the
+  mixer as well as before it.
 - Bitrate now scales with pixels per second and profile instead of the square
   root of frame size, preserving bits per pixel at higher resolutions and
   frame rates.
