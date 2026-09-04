@@ -411,13 +411,9 @@ fn advertises_high_profile(name: &str) -> bool {
         return false;
     };
     let wanted = high_profile_caps();
-    factory
-        .static_pad_templates()
-        .iter()
-        .any(|template| {
-            template.direction() == gst::PadDirection::Src
-                && template.caps().can_intersect(&wanted)
-        })
+    factory.static_pad_templates().iter().any(|template| {
+        template.direction() == gst::PadDirection::Src && template.caps().can_intersect(&wanted)
+    })
 }
 
 /// First usable encoder in the profile's preference order, configured through
@@ -502,8 +498,16 @@ fn video_encoder(
                 try_arg(&encoder, "qp-ib", "4");
                 // Speed/quality balance and keyframe interval: the two plugins
                 // spell both differently, so offer both names.
-                try_arg(&encoder, "target-usage", &profile.target_usage().to_string());
-                try_arg(&encoder, "quality-level", &profile.target_usage().to_string());
+                try_arg(
+                    &encoder,
+                    "target-usage",
+                    &profile.target_usage().to_string(),
+                );
+                try_arg(
+                    &encoder,
+                    "quality-level",
+                    &profile.target_usage().to_string(),
+                );
                 try_arg(&encoder, "key-int-max", &(framerate * 4).to_string());
                 try_arg(&encoder, "keyframe-period", &(framerate * 4).to_string());
                 try_arg(&encoder, "cabac", "true");
@@ -904,7 +908,8 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
     let frames = Arc::new(AtomicU64::new(0));
     let video_valve = valve_with_offset(&pause_offset, Some(frames.clone()))?;
     let bitrate_kbps = bitrate_for(sized.0, sized.1, framerate, config.profile);
-    let (encoder, encoder_name, rate_summary) = video_encoder(bitrate_kbps, config.profile, framerate)?;
+    let (encoder, encoder_name, rate_summary) =
+        video_encoder(bitrate_kbps, config.profile, framerate)?;
     let parse = make("h264parse")?;
     let mux_queue = queue(0, 2_000_000_000)?;
     video.extend([video_valve.clone(), encoder]);
@@ -1078,7 +1083,11 @@ fn audio_source(device: &str, profile: RecordingProfile) -> Result<Vec<gst::Elem
     source.set_property("mute", false);
     source.set_property("volume", 1.0f64);
     let resample = make("audioresample")?;
-    try_arg(&resample, "quality", &profile.resample_quality().to_string());
+    try_arg(
+        &resample,
+        "quality",
+        &profile.resample_quality().to_string(),
+    );
 
     // Pin the format every branch hands downstream. audiomixer refuses to mix
     // inputs whose caps differ, and a mono microphone alongside a stereo
@@ -1544,4 +1553,3 @@ mod tests {
         }
     }
 }
-

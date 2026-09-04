@@ -27,19 +27,6 @@ pub struct AppConfig {
     pub classic_accent: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn old_configs_gain_high_quality_defaults() {
-        let config: AppConfig = serde_json::from_str(r#"{"quality":"P1080"}"#).unwrap();
-        assert_eq!(config.quality, Quality::P1080);
-        assert_eq!(config.profile, RecordingProfile::High);
-        assert_eq!(config.framerate, FrameRate::Fps60);
-    }
-}
-
 fn config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -62,5 +49,18 @@ impl AppConfig {
         if let Ok(raw) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, raw);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_configs_gain_high_quality_defaults() {
+        let config: AppConfig = serde_json::from_str(r#"{"quality":"P1080"}"#).unwrap();
+        assert_eq!(config.quality, Quality::P1080);
+        assert_eq!(config.profile, RecordingProfile::High);
+        assert_eq!(config.framerate, FrameRate::Fps60);
     }
 }
