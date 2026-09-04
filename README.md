@@ -60,7 +60,7 @@ default.
 
 ```bash
 ./packaging/build-deb.sh
-sudo apt install ./dist/cosmic-recorder_0.2.0-beta.1_amd64.deb
+sudo apt install ./dist/cosmic-recorder_0.3.0_amd64.deb
 ```
 
 This installs both binaries, both desktop entries and the icon, and pulls in

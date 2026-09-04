@@ -4,7 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] — 2026-09-04
+
+The quality release: recordings pick a real hardware encoder, honour a
+Balanced/High/Maximum profile alongside the resolution cap, and run at a
+chosen 30 or 60 fps. Several encoder configurations that would have refused
+to start a recording — or aborted one mid-way — are fixed.
 
 ### Added
 
@@ -196,4 +201,5 @@ Initial version: floating dock, region and full-screen capture, mic/system/
 mixed audio, pause, quality cap, panel indicator, COSMIC panel applet, CLI
 mode.
 
+[0.3.0]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.2.0
