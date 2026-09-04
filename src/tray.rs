@@ -327,17 +327,23 @@ pub async fn start(
     let connection = zbus::Connection::session().await?;
     connection
         .object_server()
-        .at("/StatusNotifierItem", Item {
-            state: state.clone(),
-        })
+        .at(
+            "/StatusNotifierItem",
+            Item {
+                state: state.clone(),
+            },
+        )
         .await?;
     connection
         .object_server()
-        .at("/Menu", Menu {
-            state: state.clone(),
-            paused: paused.clone(),
-            revision: revision.clone(),
-        })
+        .at(
+            "/Menu",
+            Menu {
+                state: state.clone(),
+                paused: paused.clone(),
+                revision: revision.clone(),
+            },
+        )
         .await?;
 
     let name = connection

@@ -27,7 +27,11 @@ pub fn run(config: Config) -> Result<()> {
             }
             // The recorder dropped the sender: it failed before producing
             // frames. Surface that error instead of waiting for Ctrl+C.
-            Err(_) => return Err(recording.await?.expect_err("no started signal yet Ok result")),
+            Err(_) => {
+                return Err(recording
+                    .await?
+                    .expect_err("no started signal yet Ok result"));
+            }
         }
 
         tokio::signal::ctrl_c().await?;

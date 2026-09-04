@@ -4,6 +4,70 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.3.0] — 2026-09-04
+
+The quality release: recordings pick a real hardware encoder, honour a
+Balanced/High/Maximum profile alongside the resolution cap, and run at a
+chosen 30 or 60 fps. Several encoder configurations that would have refused
+to start a recording — or aborted one mid-way — are fixed.
+
+### Added
+
+- Balanced, High and Maximum recording profiles, independent of the existing
+  native/1080p/720p resolution cap.
+- A persistent 30/60 fps setting in both the graphical app and CLI. New and
+  migrated configurations default to High at 60 fps.
+- Startup diagnostics report the chosen encoder, output geometry, frame rate,
+  profile and target bitrate.
+
+### Fixed
+
+- Starting a Balanced recording could abort the recorder outright. Setting an
+  encoder property from a string panics when the driver's enum does not contain
+  that value, and `vah264lpenc` offers only constant-QP rate control on Intel
+  low-power hardware. Property values are now checked before being applied.
+- Recording profiles had no effect on VA-API encoders, which run in constant-QP
+  mode where bitrate and maximum QP are both ignored. The per-frame quantizers
+  are now set from the profile instead, under both the `va` and `vaapi`
+  spellings.
+- Hardware encoders are no longer passed over in favour of software x264, which
+  competed for CPU with whatever was being recorded.
+- `sharpen` is no longer set alongside Catmull-Rom scaling, where `videoscale`
+  ignores it, nor `bitrate` on x264 under constant quality, where x264 does.
+- High Profile is now requested only from encoders that advertise it. Asking an
+  encoder for a profile it cannot produce fails negotiation outright, so on such
+  hardware no recording would have started.
+
+### Changed
+
+- H.264 encoders are tuned individually: quality-oriented VA-API settings,
+  constant-quality x264, and screen-content OpenH264 settings replace the old
+  generic property list. OpenH264 can use up to four encoding threads.
+- The encoder list gained `vaapih264enc`, `nvh264enc` and `qsvh264enc`. The
+  first gives Intel machines a second hardware option where the newer `va`
+  plugin ships only the low-power encoder, and it responds far better to the
+  quantizer than that encoder does.
+- VA-API encoders are no longer asked for a bitrate rate-control mode. They
+  accept the property and then fail to encode, which would have surfaced as a
+  recording that refused to start.
+- Audio settings now follow the recording profile: AAC at 128/192/256 kbit/s
+  and resampler quality 4/8/10 for Balanced/High/Maximum. Every branch is
+  pinned to 48 kHz stereo so a mono microphone and a stereo monitor mix
+  predictably.
+- `mp4mux` writes headers first (`faststart`), so a finished recording seeks
+  and streams without reading to the end of the file.
+- Recording microphone and system audio together no longer downmixes to mono.
+  `audiomixer` negotiates its output with whatever is downstream, and the AAC
+  encoder accepts a single channel, so the format has to be pinned after the
+  mixer as well as before it.
+- Bitrate now scales with pixels per second and profile instead of the square
+  root of frame size, preserving bits per pixel at higher resolutions and
+  frame rates.
+- High and Maximum resolution caps use Catmull-Rom/Lanczos scaling rather than
+  the default bilinear filter.
+- `videoconvert` now precedes `videorate`, so compositor DMABuf formats are
+  normalised before the constant-frame-rate stage.
+
 ## [0.2.0] — 2026-07-26
 
 The stabilisation release: the recording engine no longer leaks capture
@@ -137,4 +201,5 @@ Initial version: floating dock, region and full-screen capture, mic/system/
 mixed audio, pause, quality cap, panel indicator, COSMIC panel applet, CLI
 mode.
 
+[0.3.0]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.2.0

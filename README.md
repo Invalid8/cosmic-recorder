@@ -17,8 +17,8 @@ elapsed time on screen while the border shows exactly what is being captured.*
 
 ![The settings panel: audio devices, sound mix, quality, save folder, and the 3-2-1 countdown](https://github.com/Invalid8/cosmic-recorder/releases/download/v0.2.0/demo-settings.gif)
 
-*Settings: pick your microphone and desktop audio, mix them, cap the
-resolution, choose where files land. Recording starts behind a countdown, so it
+*Settings: pick your audio sources, recording profile, 30/60 fps and resolution
+cap, then choose where files land. Recording starts behind a countdown, so it
 is never in the video.*
 
 <sub>Demos are hosted as [release assets](https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.2.0)
@@ -60,7 +60,7 @@ default.
 
 ```bash
 ./packaging/build-deb.sh
-sudo apt install ./dist/cosmic-recorder_0.2.0_amd64.deb
+sudo apt install ./dist/cosmic-recorder_0.3.0_amd64.deb
 ```
 
 This installs both binaries, both desktop entries and the icon, and pulls in
@@ -103,7 +103,7 @@ devices, without recording anything.
 | red button | start (behind a 3-2-1 countdown) / stop |
 | mic chip | mute the microphone, live, mid-recording |
 | `Screen` chip | choose full screen or drag out a region |
-| `⚙` chip | settings — devices, sound mix, quality, save folder, whether the recorder shows in the video, accent colour |
+| `⚙` chip | settings — devices, sound mix, profile, frame rate, resolution, save folder, whether the recorder shows in the video, accent colour |
 | compact pill | stop · `REC` timer · pause/resume · mic mute |
 | `✕` | quit (finishes saving first if a recording is running) |
 
@@ -150,10 +150,12 @@ cosmic-recorder --version
   --audio <mic|system|both>
   --region <X,Y,WxH>
   --quality <native|1080|720>
+  --profile <balanced|high|maximum>
+  --fps <30|60>
 ```
 
 ```bash
-cosmic-recorder --cli --audio both --quality 720
+cosmic-recorder --cli --audio both --profile high --fps 60 --quality 1080
 cosmic-recorder --cli --audio mic --region 100,100,1280x720
 ```
 
@@ -176,9 +178,9 @@ cosmic-recorder --cli --audio mic --region 100,100,1280x720
 xdg-desktop-portal (COSMIC)        — permission + picks the monitor
         │  PipeWire node id + fd
         ▼
-pipewiresrc ─ videoconvert ─ [videocrop] ─ [videoscale] ─ valve ─ H.264 ─┐
-                                                                         ├─ mp4mux ─ filesink
-pulsesrc ─ audioconvert ─ audioresample ─ [audiomixer] ─ valve ─ AAC ────┘
+pipewiresrc ─ videoconvert ─ videorate ─ [videocrop] ─ [videoscale] ─ valve ─ H.264 ─┐
+                                                                                      ├─ mp4mux ─ filesink
+pulsesrc ─ audioconvert ─ audioresample ─ [audiomixer] ─ valve ─ AAC ──────────────────┘
 ```
 
 The recorder holds the portal session open for the length of the recording and

@@ -28,9 +28,7 @@ const ENTRY: &str = "\
 const INDENT: &str = "    ";
 
 fn config_path() -> Option<PathBuf> {
-    Some(
-        dirs::config_dir()?.join("cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom"),
-    )
+    Some(dirs::config_dir()?.join("cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom"))
 }
 
 /// `None` when the boundaries are not certain — an uncertain parse must never

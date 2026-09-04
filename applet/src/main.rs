@@ -3,13 +3,13 @@
 //! button opens a popup with recorder actions; the actions talk to the main
 //! `cosmic-recorder` binary (start/toggle via `--record`, stop via `--stop`).
 
+use cosmic::Element;
 use cosmic::app::{Core, Task};
+use cosmic::iced::Rectangle;
 use cosmic::iced::core::window;
 use cosmic::iced::window::Id;
-use cosmic::iced::Rectangle;
 use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::widget::{column, text};
-use cosmic::Element;
 
 fn main() -> cosmic::iced::Result {
     cosmic::applet::run::<Applet>(())
@@ -45,7 +45,10 @@ impl Action {
         };
         // Reaped rather than left as a zombie: these processes exit almost
         // immediately, having signalled the running recorder.
-        if let Ok(mut child) = std::process::Command::new(recorder_binary()).args(args).spawn() {
+        if let Ok(mut child) = std::process::Command::new(recorder_binary())
+            .args(args)
+            .spawn()
+        {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });

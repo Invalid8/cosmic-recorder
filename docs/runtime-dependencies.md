@@ -114,8 +114,9 @@ Plus, outside GStreamer:
 `gstreamer1.0-plugins-bad` mandatory, and that same package ships
 `vah264lpenc`, `openh264enc` *and* `voaacenc` — so requiring it guarantees both
 an H.264 and an AAC encoder exist. Better ones (`gstreamer1.0-vaapi`,
-`gstreamer1.0-libav`) are `Recommends`, because `pick_encoder` walks the
-registry and takes the first that exists. On the development machine only
+`gstreamer1.0-plugins-ugly`, `gstreamer1.0-libav`) are `Recommends`, because
+the recorder walks the profile-specific preference order and takes the first
+installed encoder. On the development machine only
 `vah264lpenc` and `openh264enc` are present — `x264enc` and `vah264enc` are
 not — so the fallback chain is load-bearing rather than theoretical.
 

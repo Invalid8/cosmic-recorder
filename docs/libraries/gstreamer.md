@@ -18,9 +18,10 @@ The recorder builds this graph (`src/recorder.rs`):
 pipewiresrc fd=<portal fd> path=<node id> do-timestamp=true
   → queue (max-size-buffers=5)
   → videoconvert
+  → videorate + 30/60 fps caps
   → [videocrop]                 ← only when recording a region
-  → [videoscale + caps]         ← only when a quality cap applies
-  → queue
+  → [videoscale + caps]         ← only when a resolution cap applies
+  → valve
   → <H.264 encoder>
   → h264parse
   → queue ──────────────────────┐
@@ -40,9 +41,9 @@ pipewiresrc fd=<portal fd> path=<node id> do-timestamp=true
 | `do-timestamp=true` | PipeWire buffers arrive without usable PTS for our purposes. This makes the source stamp each buffer with the pipeline running time, which is what keeps audio and video in sync. |
 | `queue` after each source | **This is the most important non-obvious element.** `mp4mux` waits for whichever input branch is furthest behind. That back-pressures the *other* branch's source. Live sources cannot wait: `pulsesrc` overruns its ring buffer and drops samples (audible crackle), `pipewiresrc` drops frames. The queues give each branch slack to absorb an encoder hiccup. Video is capped by *buffer count* (raw 1080p is ~8 MB a frame, so a time-based cap would eat gigabytes); audio is capped by *time* (2 s of raw audio is cheap). |
 | `videoconvert` | The portal stream format is negotiated by the compositor and is commonly `BGRx`/`BGRA` (RGBA here). H.264 encoders want `I420`/`NV12`. This does that conversion. `n-threads=0` means "use as many threads as there are cores". |
-| `videorate` + caps | **Not a quality tweak — without it a recording is shorter than the time it ran for.** See §4a. |
+| `videorate` + caps | Preserves wall-clock duration and provides the selected constant 30/60 fps output. See §4a. |
 | `videocrop` | Region recording. Takes **left/right/top/bottom insets**, not an x/y/w/h rectangle — see §4. |
-| `videoscale` + a caps filter | The quality cap. `videoscale` alone does nothing; it needs a downstream caps filter stating the target size, which is why the two always appear together. |
+| `videoscale` + a caps filter | The resolution cap. High uses Catmull-Rom, Maximum gamma-aware Lanczos with sharpening; `videoscale` still needs downstream size caps to do work. Note `sharpen` only applies to the lanczos/sinc family — setting it alongside `catrom` is inert, confirmed by byte-identical output at sharpen 0.0 and 1.0. |
 | `h264parse` / `aacparse` | Muxers need properly framed, parsed elementary streams with codec headers. Without these `mp4mux` often produces a file that plays in nothing but `ffplay`. |
 | `mp4mux` | The container. **Writes its header (the `moov` atom) only on EOS.** This single fact drives the entire stop path — see §3. |
 | `filesink` | Writes bytes. Nothing clever. |
@@ -51,8 +52,8 @@ pipewiresrc fd=<portal fd> path=<node id> do-timestamp=true
 
 ## 2. Building the pipeline: `parse::launch` vs. programmatic
 
-The code currently uses `gst::parse::launch(&description)` — it formats a
-`gst-launch-1.0` string and hands it to the parser.
+The original recorder used `gst::parse::launch(&description)` — it formatted a
+`gst-launch-1.0` string and handed it to the parser.
 
 **This is a real liability, not a style preference.** The parser tokenises on
 whitespace, so any value containing a space destroys the pipeline:
@@ -67,8 +68,9 @@ filesink location=/home/me/My Videos/recording.mp4
 folder is user-configurable, so this is reachable in normal use, not a
 theoretical edge case. Verified against GStreamer 1.24.
 
-The alternative is `gst::ElementFactory::make("filesink").property("location", path)`
-plus `gst::Element::link_many`. It is more code, but:
+The current code instead builds each element with `gst::ElementFactory::make`,
+sets typed properties, and links the elements programmatically. It is more
+code, but:
 
 - property values are passed as typed values, so **no quoting or escaping
   exists at all**;
@@ -78,8 +80,8 @@ plus `gst::Element::link_many`. It is more code, but:
   "syntax error" for the whole string;
 - pad probes (needed for correct pause, §5) need element handles anyway.
 
-`parse::launch` is the right tool for prototyping a pipeline. It is the wrong
-tool once the pipeline contains user-supplied strings.
+`parse::launch` remains useful for prototyping, but not once a pipeline contains
+user-supplied paths and device identifiers.
 
 ---
 
@@ -187,9 +189,10 @@ Two placement rules:
 the interval), so on a completely idle screen the first frame can be a second
 late. That is why `NO_FRAME_TIMEOUT` is generous.
 
-**Tunable:** `FRAMERATE`, currently 30 — the screen-recording norm, and what
-`key-int-max=120` (a keyframe every ~4 s) already assumes. Raising it to 60
-doubles encoding work and file size for motion that is rarely there.
+The frame rate is user-selectable. High-quality configurations default to 60
+fps; 30 fps remains available when CPU/GPU usage and file size matter more than
+motion smoothness. The keyframe interval is calculated as four seconds at the
+selected frame rate.
 
 ## 5. Pause — what "pause" should mean and why `set_state(Paused)` is wrong
 
@@ -223,45 +226,77 @@ does the shift.
 
 ## 6. Encoder selection
 
-```rust
-const VIDEO_ENCODERS: &[(&str, &str)] = &[
-    ("vah264lpenc",  "bitrate=8000 key-int-max=120"),
-    ("vah264enc",    "bitrate=8000 key-int-max=120"),
-    ("x264enc",      "tune=zerolatency speed-preset=veryfast bitrate=8000 key-int-max=120"),
-    ("openh264enc",  "rate-control=bitrate bitrate=8000000"),
-];
-```
+The order is **hardware first, always**. Software encoding competes for CPU
+with whatever is on screen, so putting x264 ahead of a hardware encoder makes
+the recorder stutter the very thing it is recording — on a 15 W laptop at
+1080p60 this is not subtle. High and Maximum prefer the full-feature VA
+encoder, then `vaapih264enc`, then low-power VA, then NVENC/QSV; x264 and
+OpenH264 are the last two rungs. Balanced puts low-power VA first for a
+lighter GPU load.
 
-`gst::ElementFactory::find(name)` asks the plugin registry whether an element
-exists, so the list degrades gracefully across machines. Order is
-hardware-first.
+`vaapih264enc` is in the ladder despite being the older plugin because on Intel
+hardware where the newer `va` plugin ships only the low-power encoder, it is a
+second hardware option — and a more responsive one. Measured on UHD 620 with a
+noise pattern, `vaapih264enc` moves from 75 MB at QP 18 to 46 MB at QP 30, while
+`vah264lpenc` barely moves (51 MB to 49 MB): the low-power engine largely
+ignores the quantizer it is given.
 
-The property strings are not decoration — the defaults are tuned for *file
-transcoding* and misbehave on live capture:
+Each implementation has different controls, so the recorder does not send one
+generic property list to all of them:
 
-- `x264enc` defaults to multi-frame lookahead, which buffers whole seconds and
-  stalls the pipeline. `tune=zerolatency` disables it.
-- `openh264enc` defaults to **128 kbit/s**, which looks like a fax. Note its
-  `bitrate` is in **bit/s** while every other encoder here uses **kbit/s** —
-  hence `8000` vs `8000000`.
-- VA-API encoders ignore `bitrate` under CQP rate control, so setting it is
-  harmless where it does not apply and correct where it does.
-- `key-int-max=120` — a keyframe every ~4 s at 30 fps. Lower values make the
-  file seekable and more robust to truncation, at a size cost.
+- **VA encoders** (`vah264enc`, `vaapih264enc`, `vah264lpenc`) always use
+  **constant QP**, and the bitrate is not sent to them at all.
 
-**Tunables here, in rough order of user-visible impact:**
+  This is deliberate and was arrived at the hard way. `vah264lpenc` exposes
+  `rate-control` with exactly one value, `cqp`, and rejects anything else
+  outright. `vaapih264enc` is worse: its enum advertises `cbr`, `vbr`,
+  `vbr_constrained`, `icq` and `qvbr`, it *accepts* every one of them as a
+  property — and then every one fails at runtime on UHD 620 with
+  `not-negotiated`. Only `cqp` encodes.
 
-| Knob | Effect |
-|---|---|
-| `bitrate` | Fixed 8 Mbit/s regardless of resolution. Fine for 1080p, thin for 4K, wasteful for 720p. Scaling it with pixel count would be a straightforward improvement. |
-| `key-int-max` | Seek granularity and crash resilience vs. file size. |
-| Encoder order | Adding `nvh264enc` / `qsvh264enc` would widen hardware coverage. |
-| Codec | Swapping H.264 for `vah265enc`/`x265enc` (smaller files, worse compatibility) or VP9/AV1 (`webm`) means changing the parser and muxer to match. |
-| `speed-preset` | `veryfast` favours CPU headroom over compression. |
+  **A property that sets cleanly is not evidence the driver implements the
+  mode.** There is no way to find out short of running the pipeline, and the
+  only pipeline available is the user's actual recording. So the recorder does
+  not gamble: CQP everywhere, with `qpi`/`qpp`/`qpb` on the `va` plugin and
+  `init-qp`/`qp-ip`/`qp-ib` on the older `vaapi` one. Constant quality is the
+  better fit for screen capture regardless — there is no bitrate budget to
+  meet, only a picture to keep readable.
+- `x264enc` uses constant-quality mode at Q23/Q20/Q17 for
+  Balanced/High/Maximum. **No bitrate is set**: x264 ignores it under
+  `pass=qual`. `zerolatency` prevents live-pipeline stalls while progressively
+  slower presets spend more CPU on the higher profiles.
+- `openh264enc` uses screen-content mode, medium/high complexity, bitrate
+  control and a profile-dependent maximum QP. Its bitrate is expressed in
+  bit/s rather than kbit/s. Up to four auto-sized slices allow it to encode on
+  multiple CPU threads instead of becoming a single-core bottleneck.
 
-On the development machine only `vah264lpenc` and `openh264enc` are present —
-`x264enc` (from `gstreamer1.0-plugins-ugly`) and `vah264enc` are not installed.
-The fallback chain is therefore load-bearing, not theoretical.
+**`set_arg` returns whether the value took, and never panics.** This is not
+defensive style, it is a crash fix: `set_property_from_str` panics on a value
+the property's enum does not contain, and an earlier revision sent
+`rate-control=cbr` to a CQP-only `vah264lpenc`, killing the recorder the moment
+a Balanced recording started. Checking that the property exists is not enough —
+the *value* has to be checked against the property's type too, because the same
+element name accepts different enum values on different drivers and GStreamer
+versions. Where a property is genuinely optional, `try_arg` discards the result
+explicitly.
+
+The same property indirection covers the `va` and `vaapi` plugins spelling
+things differently — `key-int-max` vs `keyframe-period`, `target-usage` vs
+`quality-level`. Both names are offered; the absent one is skipped.
+
+A downstream H.264 caps filter requests High Profile, which keeps CABAC and 8×8
+transforms available instead of letting an encoder fall back to the less
+efficient constrained-baseline profile. **It is added only where the encoder's
+factory advertises High in its src pad template**, because asking for a profile
+an encoder cannot produce is a negotiation failure — the recording does not
+start at all — rather than a quiet downgrade. Every encoder in the ladder
+advertises High on the development machine; the check exists because the
+fallback chain is there precisely for machines that differ.
+
+Bitrate is calculated from `width × height × fps × bits-per-pixel`, then
+clamped per profile. That preserves approximately constant bit allocation per
+pixel as resolution and frame rate rise. The startup log reports the encoder,
+profile, geometry, frame rate and target chosen for each recording.
 
 ---
 
