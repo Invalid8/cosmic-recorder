@@ -18,13 +18,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use iced::widget::{Space, button, column, container, mouse_area, pick_list, row, stack, text};
+use iced::window;
 use iced::{
     Alignment, Color, Element, Event, Length, Point, Subscription, Task, Vector, event, keyboard,
     mouse,
 };
-use iced_layershell::application;
-use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer};
-use iced_layershell::settings::{LayerShellSettings, Settings};
+use iced_layershell::build_pattern::daemon;
+use iced_layershell::reexport::{
+    Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption,
+};
+use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
 use iced_layershell::to_layer_message;
 use tokio::sync::{mpsc, oneshot};
 
@@ -56,43 +59,30 @@ pub fn run(initial_state: Option<String>, record_now: bool) -> Result<()> {
         Some(other) => anyhow::bail!("unknown --ui-state {other:?}"),
     };
     let screen = outputs::logical_size();
-    let scale = (screen.0 as f32 / DESIGN_SCREEN_WIDTH).clamp(1.0, 2.5);
-    let config = AppConfig::load();
-    apply_accent(&config);
-    let pos = config
-        .dock_pos
-        .filter(|(x, y)| *x >= 0.0 && *x <= screen.0 as f32 && *y >= 0.0 && *y <= screen.1 as f32)
-        .unwrap_or((screen.0 as f32 / 2.0, INITIAL_BOTTOM * scale));
+    apply_accent(&AppConfig::load());
     let shortcut_registered = crate::shortcut::ensure();
-    let (anchor, size, margin) = if target == Mode::RegionSelect {
-        (
-            Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
-            None,
-            (0, 0, 0, 0),
-        )
-    } else {
-        let size = floating_surface(target, scale, false, false);
-        (
-            Anchor::Bottom | Anchor::Left,
-            Some(size),
-            margins_for(screen, pos, size),
-        )
-    };
-    application(
-        move || App::new(target, screen, shortcut_registered, record_now),
+    daemon(
+        move || {
+            let app = App::new(target, screen, shortcut_registered, record_now);
+            let open = Task::done(Message::NewLayerShell {
+                settings: app.bar_settings(),
+                id: app.bar,
+            });
+            (app, open)
+        },
         namespace,
         update,
         view,
     )
     .style(style)
     .subscription(subscription)
+    // Background: the runtime opens no surface of its own, so every surface
+    // this app has is one it asked for and can close independently. The
+    // settings below are therefore only defaults — each surface carries its
+    // own `NewLayerShellSettings`.
     .settings(Settings {
         layer_settings: LayerShellSettings {
-            anchor,
-            layer: Layer::Top,
-            size,
-            margin,
-            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            start_mode: StartMode::Background,
             ..Default::default()
         },
         ..Default::default()
@@ -312,6 +302,9 @@ impl Recording {
 
 struct App {
     config: AppConfig,
+    /// The layer surface the dock/pill/card is drawn on. Every geometry
+    /// action names a surface now, and this is the one that morphs.
+    bar: window::Id,
     mode: Mode,
     target: Target,
     region: Option<(Region, Option<(u32, u32)>)>,
@@ -415,6 +408,7 @@ impl App {
         };
         Self {
             config,
+            bar: window::Id::unique(),
             mode,
             target: Target::FullScreen,
             region: None,
@@ -511,31 +505,78 @@ impl App {
                 (0, 0, bottom.round() as i32, left.round() as i32),
             )
         };
-        Task::batch([
-            Task::done(Message::AnchorSizeChange(anchor, size)),
-            Task::done(Message::MarginChange(margin)),
-        ])
+        self.reanchor(anchor, size, margin)
     }
 
     fn morph_fullscreen(&self) -> Task<Message> {
-        Task::batch([
-            Task::done(Message::AnchorSizeChange(
-                Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
-                (0, 0),
-            )),
-            Task::done(Message::MarginChange((0, 0, 0, 0))),
-        ])
+        self.reanchor(
+            Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+            (0, 0),
+            (0, 0, 0, 0),
+        )
     }
 
     /// Center of the screen (no anchors): the countdown card.
     fn morph_center(&self) -> Task<Message> {
+        self.reanchor(
+            Anchor::empty(),
+            floating_surface(Mode::Countdown, self.scale, false, false),
+            (0, 0, 0, 0),
+        )
+    }
+
+    /// Re-anchor, resize and re-margin the bar surface in one batch.
+    fn reanchor(
+        &self,
+        anchor: Anchor,
+        size: (u32, u32),
+        margin: (i32, i32, i32, i32),
+    ) -> Task<Message> {
         Task::batch([
-            Task::done(Message::AnchorSizeChange(
-                Anchor::empty(),
-                floating_surface(Mode::Countdown, self.scale, false, false),
-            )),
-            Task::done(Message::MarginChange((0, 0, 0, 0))),
+            Task::done(Message::AnchorSizeChange {
+                id: self.bar,
+                anchor,
+                size,
+            }),
+            Task::done(Message::MarginChange {
+                id: self.bar,
+                margin,
+            }),
         ])
+    }
+
+    /// The layer surface the bar lives on, described for `NewLayerShell`.
+    ///
+    /// `exclusive_zone: -1` is what lets the dock sit at true screen
+    /// coordinates over COSMIC's own panel, rather than being pushed out of
+    /// the area that panel reserves.
+    fn bar_settings(&self) -> NewLayerShellSettings {
+        let (anchor, size, margin) = if matches!(self.mode, Mode::RegionSelect | Mode::RegionReady)
+        {
+            (
+                Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+                None,
+                (0, 0, 0, 0),
+            )
+        } else {
+            let size = self.surface_size();
+            (
+                Anchor::Bottom | Anchor::Left,
+                Some(size),
+                margins_for(self.screen, self.pos, size),
+            )
+        };
+        NewLayerShellSettings {
+            size,
+            layer: Layer::Top,
+            anchor,
+            exclusive_zone: Some(-1),
+            margin: Some(margin),
+            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            output_option: OutputOption::Active,
+            events_transparent: false,
+            namespace: None,
+        }
     }
 
     fn recording_config(&self) -> recorder::Config {
@@ -569,7 +610,7 @@ impl App {
     }
 }
 
-#[to_layer_message]
+#[to_layer_message(multi)]
 #[derive(Debug, Clone)]
 enum Message {
     RecordPressed,
@@ -615,13 +656,18 @@ enum Message {
     /// Quit, now that any recording has finished saving.
     QuitNow,
     Tick,
-    IcedEvent(Event),
+    IcedEvent(window::Id, Event),
     Noop,
 }
 
 fn subscription(app: &App) -> Subscription<Message> {
     let mut subs = vec![
-        event::listen().map(Message::IcedEvent),
+        // Every surface's events arrive on one stream, so each carries the
+        // id of the surface it happened on.
+        event::listen_with(|event, status, id| match status {
+            event::Status::Ignored => Some(Message::IcedEvent(id, event)),
+            event::Status::Captured => None,
+        }),
         Subscription::run(stop_signals),
         Subscription::run(pause_signals),
         Subscription::run(record_signals),
@@ -1291,7 +1337,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
 
-        Message::IcedEvent(ev) => on_event(app, ev),
+        Message::IcedEvent(id, ev) => on_event(app, id, ev),
         Message::Noop => Task::none(),
         _ => Task::none(),
     }
@@ -1304,9 +1350,9 @@ fn cancel_countdown(app: &mut App) -> Task<Message> {
     Task::batch([discard_pending(app), morph_soft(app)])
 }
 
-fn on_event(app: &mut App, ev: Event) -> Task<Message> {
+fn on_event(app: &mut App, id: window::Id, ev: Event) -> Task<Message> {
     match ev {
-        Event::Window(iced::window::Event::Resized(size)) => {
+        Event::Window(iced::window::Event::Resized(size)) if id == app.bar => {
             let size = (size.width as u32, size.height as u32);
             // A late resize from an earlier small morph must not be mistaken
             // for fullscreen: it would clobber the stored screen size.
@@ -1649,7 +1695,10 @@ fn style(app: &App, _theme: &iced::Theme) -> iced::theme::Style {
     }
 }
 
-fn view(app: &App) -> Element<'_, Message> {
+fn view(app: &App, id: window::Id) -> Element<'_, Message> {
+    if id != app.bar {
+        return Space::new().width(Length::Fill).height(Length::Fill).into();
+    }
     // Around every surface resize (drag or mode morph) nothing is drawn:
     // whatever stale buffer the compositor briefly shows at the new
     // geometry is fully transparent, so the UI can blink but never flash
