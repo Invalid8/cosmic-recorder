@@ -1,5 +1,11 @@
-//! The Cosmic dock: one wlr-layer-shell surface, morphed between the dock,
-//! settings panel, compact pill, countdown card and region overlay.
+//! The Cosmic dock: a wlr-layer-shell surface morphed between the dock,
+//! compact pill, countdown card and region overlay, plus a second surface
+//! for whichever panel is open above it.
+//!
+//! The panel is deliberately *not* the same surface as the bar. Growing one
+//! surface to make room for a panel means the compositor briefly presents the
+//! old buffer at the new geometry, which is what made the bar flash when a
+//! panel closed. A separate surface leaves the bar continuously mapped.
 //!
 //! Dimensions are design pixels from design/design.pen (a 1280-wide desktop),
 //! multiplied by `App::scale`. Screen size comes from [`outputs`] before any
@@ -49,6 +55,8 @@ const COUNTDOWN_SECONDS: u8 = 3;
 /// above it a hold-drag that drops on release.
 const DRAG_PLACE_THRESHOLD: f32 = 6.0;
 const PANEL_ANIM: Duration = Duration::from_millis(220);
+/// Between the bar and the panel above it (design px).
+const PANEL_GAP: f32 = 10.0;
 
 pub fn run(initial_state: Option<String>, record_now: bool) -> Result<()> {
     let target = match initial_state.as_deref() {
@@ -63,12 +71,17 @@ pub fn run(initial_state: Option<String>, record_now: bool) -> Result<()> {
     let shortcut_registered = crate::shortcut::ensure();
     daemon(
         move || {
-            let app = App::new(target, screen, shortcut_registered, record_now);
-            let open = Task::done(Message::NewLayerShell {
+            let mut app = App::new(target, screen, shortcut_registered, record_now);
+            let bar = Task::done(Message::NewLayerShell {
                 settings: app.bar_settings(),
                 id: app.bar,
             });
-            (app, open)
+            // Booting straight into a panel state (`--ui-state settings`)
+            // needs its surface too; every later change goes through the
+            // same reconciliation.
+            let wanted = wanted_panel(&app);
+            let panel = set_panel(&mut app, wanted);
+            (app, Task::batch([bar, panel]))
         },
         namespace,
         update,
@@ -113,12 +126,13 @@ pub fn apply_accent(config: &AppConfig) {
 }
 
 /// Surface size for the bottom-anchored floating modes.
-fn floating_surface(mode: Mode, scale: f32, show_picker: bool, hidden: bool) -> (u32, u32) {
+///
+/// Settings is the same size as the dock: the panel it opens lives on its
+/// own surface, so the bar underneath it never changes size.
+fn floating_surface(mode: Mode, scale: f32, hidden: bool) -> (u32, u32) {
     let su = |v: f32| (v * scale).round().max(1.0) as u32;
     match mode {
-        Mode::Dock if show_picker => (su(620.0), su(150.0)),
-        Mode::Dock => (su(620.0), su(78.0)),
-        Mode::Settings => (su(620.0), su(680.0)),
+        Mode::Dock | Mode::Settings => (su(620.0), su(78.0)),
         // Recording with the UI hidden: a 1×1 dot of nothing.
         Mode::Compact if hidden => (1, 1),
         Mode::Compact => (su(400.0), su(70.0)),
@@ -242,6 +256,38 @@ fn elide(label: &str) -> String {
         .collect()
 }
 
+/// What is open on the panel surface above the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Settings,
+    Picker,
+}
+
+impl Panel {
+    /// The panel's own content height, which the reveal animation grows to.
+    fn content_height(self) -> f32 {
+        match self {
+            Panel::Settings => 340.0,
+            Panel::Picker => 60.0,
+        }
+    }
+
+    /// The surface is taller than the content on purpose. A `pick_list` menu
+    /// is drawn in an overlay layer *inside* its own surface and cannot be
+    /// shown outside it, so the spare room beyond the panel is the headroom a
+    /// dropdown opens into. These are the old combined surface's heights less
+    /// the bar and the gap, so the headroom is exactly what it always was.
+    /// See docs/known-issues.md #4.
+    fn surface_height(self) -> f32 {
+        match self {
+            // 680 - 78 - 10
+            Panel::Settings => 592.0,
+            // 150 - 78 - 10; the picker has no dropdowns to make room for.
+            Panel::Picker => 62.0,
+        }
+    }
+}
+
 /// One settings select.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Menu {
@@ -305,6 +351,9 @@ struct App {
     /// The layer surface the dock/pill/card is drawn on. Every geometry
     /// action names a surface now, and this is the one that morphs.
     bar: window::Id,
+    /// The panel surface, while one is open. Created and destroyed rather
+    /// than resized into and out of the bar.
+    panel: Option<(window::Id, Panel)>,
     mode: Mode,
     target: Target,
     region: Option<(Region, Option<(u32, u32)>)>,
@@ -409,6 +458,7 @@ impl App {
         Self {
             config,
             bar: window::Id::unique(),
+            panel: None,
             mode,
             target: Target::FullScreen,
             region: None,
@@ -471,16 +521,14 @@ impl App {
             Mode::Compact => Mode::Compact,
             _ => Mode::Dock,
         };
-        floating_surface(base, self.scale, false, false).1 as f32
+        floating_surface(base, self.scale, false).1 as f32
     }
 
     fn surface_size(&self) -> (u32, u32) {
         match self.mode {
             Mode::RegionSelect | Mode::RegionReady => self.screen,
-            Mode::Compact => {
-                floating_surface(Mode::Compact, self.scale, false, self.recorder_hidden())
-            }
-            mode => floating_surface(mode, self.scale, self.show_picker, false),
+            Mode::Compact => floating_surface(Mode::Compact, self.scale, self.recorder_hidden()),
+            mode => floating_surface(mode, self.scale, false),
         }
     }
 
@@ -520,7 +568,7 @@ impl App {
     fn morph_center(&self) -> Task<Message> {
         self.reanchor(
             Anchor::empty(),
-            floating_surface(Mode::Countdown, self.scale, false, false),
+            floating_surface(Mode::Countdown, self.scale, false),
             (0, 0, 0, 0),
         )
     }
@@ -543,6 +591,50 @@ impl App {
                 margin,
             }),
         ])
+    }
+
+    /// The panel surface, hugging the bar's outward edge across the same
+    /// gap the stacked layout used, and the same width so the two line up.
+    ///
+    /// The height is trimmed to the room actually available rather than the
+    /// margin being clamped: clamping would slide the panel back over the
+    /// bar on a short screen, whereas a shorter surface just means less
+    /// dropdown headroom.
+    fn panel_settings(&self, panel: Panel) -> NewLayerShellSettings {
+        let width = floating_surface(Mode::Dock, self.scale, false).0;
+        let (sw, sh) = (self.screen.0 as f32, self.screen.1 as f32);
+        let left = (self.pos.0 - width as f32 / 2.0).clamp(0.0, (sw - width as f32).max(0.0));
+        let gap = self.s(PANEL_GAP);
+        // Distance from the screen edge the panel is anchored to, to the
+        // panel's own bar-facing edge.
+        let offset = if self.panels_below() {
+            sh - self.pos.1 + gap
+        } else {
+            self.pos.1 + self.base_height() + gap
+        };
+        let height = self
+            .s(panel.surface_height())
+            .min((sh - offset).max(0.0))
+            .round()
+            .max(1.0) as u32;
+        let offset = offset.round().max(0.0) as i32;
+        let left = left.round() as i32;
+        let (anchor, margin) = if self.panels_below() {
+            (Anchor::Top | Anchor::Left, (offset, 0, 0, left))
+        } else {
+            (Anchor::Bottom | Anchor::Left, (0, 0, offset, left))
+        };
+        NewLayerShellSettings {
+            size: Some((width, height)),
+            layer: Layer::Top,
+            anchor,
+            exclusive_zone: Some(-1),
+            margin: Some(margin),
+            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            output_option: OutputOption::Active,
+            events_transparent: false,
+            namespace: None,
+        }
     }
 
     /// The layer surface the bar lives on, described for `NewLayerShell`.
@@ -959,6 +1051,51 @@ fn saved_status(path: &std::path::Path) -> String {
 }
 
 fn update(app: &mut App, message: Message) -> Task<Message> {
+    let task = update_message(app, message);
+    // One place decides whether a panel surface should exist, so no handler
+    // can leave a panel stranded over a mode that has none — and none of
+    // them has to remember to close it.
+    Task::batch([task, set_panel(app, wanted_panel(app))])
+}
+
+/// The panel the current state calls for. Panels belong to the resting dock:
+/// recording, the countdown and region selection have none.
+fn wanted_panel(app: &App) -> Option<Panel> {
+    match app.mode {
+        _ if app.dragging => None,
+        Mode::Settings => Some(Panel::Settings),
+        Mode::Dock if app.show_picker => Some(Panel::Picker),
+        _ => None,
+    }
+}
+
+/// Open, swap or close the panel surface, leaving the bar alone — which is
+/// the whole point: a surface that never resizes cannot flash a stale buffer
+/// at its new geometry. See docs/known-issues.md #2.
+fn set_panel(app: &mut App, want: Option<Panel>) -> Task<Message> {
+    if app.panel.map(|(_, kind)| kind) == want {
+        return Task::none();
+    }
+    let mut tasks = Vec::new();
+    if let Some((id, _)) = app.panel.take() {
+        tasks.push(Task::done(Message::RemoveWindow(id)));
+    }
+    if let Some(kind) = want {
+        let id = window::Id::unique();
+        app.panel = Some((id, kind));
+        // The reveal starts when the surface actually appears, not here, so
+        // the animation is not half over before its first frame.
+        app.panel_anim = None;
+        app.panel_anim_pending = true;
+        tasks.push(Task::done(Message::NewLayerShell {
+            settings: app.panel_settings(kind),
+            id,
+        }));
+    }
+    Task::batch(tasks)
+}
+
+fn update_message(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::RecordPressed => {
             if app.recording.is_some() {
@@ -1084,15 +1221,9 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::SettingsToggle => {
             let opening = app.mode != Mode::Settings;
-            app.mode = if opening {
-                app.panel_anim = Some(Instant::now());
-                app.panel_anim_pending = true;
-                Mode::Settings
-            } else {
-                Mode::Dock
-            };
+            app.mode = if opening { Mode::Settings } else { Mode::Dock };
             app.show_picker = false;
-            let mut tasks = vec![morph_soft(app)];
+            let mut tasks = Vec::new();
             if opening {
                 // The list is otherwise whatever existed at launch, so a
                 // headset or USB mic plugged in since then never appears.
@@ -1144,14 +1275,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::PickerToggle => {
             app.show_picker = !app.show_picker;
-            if app.show_picker {
-                app.panel_anim = Some(Instant::now());
-                app.panel_anim_pending = true;
-            }
             if app.mode == Mode::Settings {
                 app.mode = Mode::Dock;
             }
-            morph_soft(app)
+            Task::none()
         }
         Message::Quit => {
             // A second quit while already saving means the user (or the
@@ -1177,7 +1304,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::PickFullScreen => {
             app.target = Target::FullScreen;
             app.show_picker = false;
-            morph_soft(app)
+            Task::none()
         }
         Message::PickRegion => {
             app.mode = Mode::RegionSelect;
@@ -1352,6 +1479,15 @@ fn cancel_countdown(app: &mut App) -> Task<Message> {
 
 fn on_event(app: &mut App, id: window::Id, ev: Event) -> Task<Message> {
     match ev {
+        Event::Window(iced::window::Event::Resized(_))
+            if app.panel.is_some_and(|(panel, _)| panel == id) =>
+        {
+            if app.panel_anim_pending {
+                app.panel_anim = Some(Instant::now());
+                app.panel_anim_pending = false;
+            }
+            Task::none()
+        }
         Event::Window(iced::window::Event::Resized(size)) if id == app.bar => {
             let size = (size.width as u32, size.height as u32);
             // A late resize from an earlier small morph must not be mistaken
@@ -1364,31 +1500,24 @@ fn on_event(app: &mut App, id: window::Id, ev: Event) -> Task<Message> {
                 // The surface is back to bar size: the drop has landed.
                 app.drag_settling = false;
             }
-            if app.dragging {
-                if fullscreen {
+            if fullscreen {
+                if app.dragging {
                     // Cursor coords are global from here on.
                     app.drag_live = true;
                     app.screen = size;
-                }
-            } else if matches!(app.mode, Mode::RegionSelect | Mode::RegionReady) {
-                if fullscreen {
+                } else if matches!(app.mode, Mode::RegionSelect | Mode::RegionReady) {
                     // The overlay covers the output, so this is also the
                     // truest screen size — correct boot-time detection.
                     app.overlay_size = Some(size);
                     app.screen = size;
                 }
-            } else if app.panel_anim_pending {
-                // The panel surface just appeared: start its reveal now so
-                // the animation isn't half over before the first frame.
-                app.panel_anim = Some(Instant::now());
-                app.panel_anim_pending = false;
             }
             Task::none()
         }
         Event::Mouse(mouse::Event::CursorMoved { position }) => {
             app.cursor = position;
             if app.dragging && app.drag_live {
-                let base = floating_surface(app.mode, app.scale, false, false);
+                let base = floating_surface(app.mode, app.scale, false);
                 let (w, h) = (base.0 as f32, base.1 as f32);
                 let (sw, sh) = (app.screen.0 as f32, app.screen.1 as f32);
                 let grab = *app.drag_grab.get_or_insert_with(|| {
@@ -1696,6 +1825,11 @@ fn style(app: &App, _theme: &iced::Theme) -> iced::theme::Style {
 }
 
 fn view(app: &App, id: window::Id) -> Element<'_, Message> {
+    if let Some((panel, kind)) = app.panel
+        && panel == id
+    {
+        return panel_view(app, kind);
+    }
     if id != app.bar {
         return Space::new().width(Length::Fill).height(Length::Fill).into();
     }
@@ -1717,24 +1851,24 @@ fn view(app: &App, id: window::Id) -> Element<'_, Message> {
             Space::new().width(Length::Fill).height(Length::Fill).into()
         }
         Mode::Compact => stack_items(app, vec![compact_pill(app)]),
-        Mode::Dock if app.show_picker => {
-            let picker = reveal(app, picker_row(app), app.s(60.0));
-            if app.panels_below() {
-                stack_items(app, vec![dock_bar(app), picker])
-            } else {
-                stack_items(app, vec![picker, dock_bar(app)])
-            }
-        }
-        Mode::Dock => stack_items(app, vec![dock_bar(app)]),
-        Mode::Settings => {
-            let panel = reveal(app, settings_panel(app), app.s(340.0));
-            if app.panels_below() {
-                stack_items(app, vec![dock_bar(app), panel])
-            } else {
-                stack_items(app, vec![panel, dock_bar(app)])
-            }
-        }
+        Mode::Dock | Mode::Settings => stack_items(app, vec![dock_bar(app)]),
     }
+}
+
+/// The panel surface: the panel alone, hugging the edge the bar is on, with
+/// the rest of the surface left as dropdown headroom.
+fn panel_view(app: &App, kind: Panel) -> Element<'_, Message> {
+    if app.dragging || app.drag_settling {
+        return Space::new().width(Length::Fill).height(Length::Fill).into();
+    }
+    let content = match kind {
+        Panel::Settings => settings_panel(app),
+        Panel::Picker => picker_row(app),
+    };
+    stack_items(
+        app,
+        vec![reveal(app, content, app.s(kind.content_height()))],
+    )
 }
 
 /// The panel grows out of the dock's edge, clipped, with a cubic ease-out.
@@ -1781,7 +1915,7 @@ fn stack_items<'a>(app: &App, items: Vec<Element<'a, Message>>) -> Element<'a, M
 
 /// The bar drawn at the cursor inside the fullscreen drag surface.
 fn drag_overlay(app: &App) -> Element<'_, Message> {
-    let base = floating_surface(app.mode, app.scale, false, false);
+    let base = floating_surface(app.mode, app.scale, false);
     let (w, h) = (base.0 as f32, base.1 as f32);
     let (sw, sh) = (app.screen.0 as f32, app.screen.1 as f32);
     let left = (app.pos.0 - w / 2.0).clamp(0.0, (sw - w).max(0.0));
