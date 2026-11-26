@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Dragging the dock blanked it when the drag began and again when it was
+  dropped, because the bar's own surface grew to fill the screen and shrank
+  back. The drag now happens on a separate fullscreen surface that draws the
+  bar under the cursor; the bar surface never changes size, and on drop it
+  moves to where the bar already is on screen. A click that places a bar
+  following the cursor no longer lands on the button under it.
+- The settings panel was cut off when the dock sat near the middle of the
+  screen: at 1.5× on a 1080p display its nine rows needed more room than
+  there was above or below the dock. It is now two columns, as wide as the
+  dock and about two thirds the height, and opens on whichever side fits. The
+  dock and the panel share one fixed width, so the bar also no longer changes
+  width when its capture label does.
+- Settings panels appeared at once instead of growing out of the dock: the
+  reveal waited for a resize event that a newly opened surface never sends.
+
 ## [0.3.1] — 2026-11-26
 
 A reliability release: a recording no longer hangs or is lost when the screen

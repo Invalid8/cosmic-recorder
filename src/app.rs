@@ -11,8 +11,10 @@
 //! multiplied by `App::scale`. Screen size comes from [`outputs`] before any
 //! surface exists.
 //!
-//! Dragging goes fullscreen and draws the bar at the cursor — pure
-//! re-rendering, no compositor round-trips — then re-anchors on drop.
+//! Dragging opens a third, fullscreen surface that draws the bar at the
+//! cursor — pure re-rendering, no compositor round-trips. The bar surface
+//! hides underneath without resizing, and on drop moves to where the drag
+//! surface already shows it before that surface goes away.
 //!
 //! The portal is negotiated *before* the countdown: `Screencast::start` is
 //! what shows the permission dialog, and doing it later put that dialog in
@@ -57,6 +59,8 @@ const DRAG_PLACE_THRESHOLD: f32 = 6.0;
 const PANEL_ANIM: Duration = Duration::from_millis(220);
 /// Between the bar and the panel above it (design px).
 const PANEL_GAP: f32 = 10.0;
+/// The dock bar and the settings panel share one width so their edges line up.
+const DOCK_WIDTH: f32 = 560.0;
 
 pub fn run(initial_state: Option<String>, record_now: bool) -> Result<()> {
     let target = match initial_state.as_deref() {
@@ -267,7 +271,7 @@ impl Panel {
     /// The panel's own content height, which the reveal animation grows to.
     fn content_height(self) -> f32 {
         match self {
-            Panel::Settings => 340.0,
+            Panel::Settings => 279.0,
             Panel::Picker => 60.0,
         }
     }
@@ -275,14 +279,11 @@ impl Panel {
     /// The surface is taller than the content on purpose. A `pick_list` menu
     /// is drawn in an overlay layer *inside* its own surface and cannot be
     /// shown outside it, so the spare room beyond the panel is the headroom a
-    /// dropdown opens into. These are the old combined surface's heights less
-    /// the bar and the gap, so the headroom is exactly what it always was.
-    /// See docs/known-issues.md #4.
+    /// dropdown opens into. See docs/known-issues.md #4.
     fn surface_height(self) -> f32 {
         match self {
-            // 680 - 78 - 10
-            Panel::Settings => 592.0,
-            // 150 - 78 - 10; the picker has no dropdowns to make room for.
+            Panel::Settings => 279.0 + 174.0,
+            // The picker has no dropdowns to make room for.
             Panel::Picker => 62.0,
         }
     }
@@ -376,13 +377,19 @@ struct App {
     pos: (f32, f32),
     /// A drag (hold or click-move-click) is in progress.
     dragging: bool,
-    /// The bar was just dropped; keep rendering it position-aware until the
-    /// surface has shrunk back, so no frame can flash it elsewhere.
-    drag_settling: bool,
+    /// The fullscreen surface that draws the bar while it is dragged. It
+    /// outlives the drop briefly, so the bar is never missing from screen.
+    drag_surface: Option<window::Id>,
+    /// Top-left of the bar surface, which stays put during a drag. A held
+    /// button keeps the pointer on it, so its events are offset by this.
+    drag_bar_origin: Vector,
     /// Cursor offset within the bar box, fixed at the first dragged move.
     drag_grab: Option<Vector>,
-    /// The drag surface has gone fullscreen; cursor coords are now global.
+    /// The drag surface is on screen, so the bar surface can hide.
     drag_live: bool,
+    /// Dropped: the bar surface is moving under the drag surface and stays
+    /// hidden until it has, or it would show a frame at its old place.
+    drag_landing: bool,
     /// The bar traveled during this drag (hold-drag drops on release).
     drag_moved: bool,
     /// A clean click armed click-move-click placement: next click drops.
@@ -474,7 +481,9 @@ impl App {
             scale,
             pos,
             dragging: false,
-            drag_settling: false,
+            drag_surface: None,
+            drag_landing: false,
+            drag_bar_origin: Vector::new(0.0, 0.0),
             drag_grab: None,
             drag_live: false,
             drag_moved: false,
@@ -510,9 +519,24 @@ impl App {
         !self.config.show_recorder && self.recording.is_some()
     }
 
-    /// Panels open below the dock once it has been dragged to the top half.
+    /// Panels open below the dock once it has been dragged to the top half,
+    /// unless only the other side has room for the settings panel.
     fn panels_below(&self) -> bool {
-        self.pos.1 > self.screen.1 as f32 / 2.0
+        let sh = self.screen.1 as f32;
+        let preferred = self.pos.1 > sh / 2.0;
+        let room = |below: bool| {
+            if below {
+                self.pos.1
+            } else {
+                sh - self.pos.1 - self.base_height()
+            }
+        };
+        let needed = self.s(Panel::Settings.content_height() + PANEL_GAP);
+        if room(preferred) >= needed || room(preferred) >= room(!preferred) {
+            preferred
+        } else {
+            !preferred
+        }
     }
 
     /// Height of the bar itself (dock or pill) — the thing `pos` anchors.
@@ -522,6 +546,25 @@ impl App {
             _ => Mode::Dock,
         };
         floating_surface(base, self.scale, false).1 as f32
+    }
+
+    /// The edge of its surface the bar hugs: the one away from the panel.
+    fn bar_edge(&self) -> iced::alignment::Vertical {
+        if self.panels_below() {
+            iced::alignment::Vertical::Top
+        } else {
+            iced::alignment::Vertical::Bottom
+        }
+    }
+
+    /// Where the bar is on screen: (left, top, width, height).
+    fn bar_box(&self) -> (f32, f32, f32, f32) {
+        let base = floating_surface(self.mode, self.scale, false);
+        let (w, h) = (base.0 as f32, base.1 as f32);
+        let (sw, sh) = (self.screen.0 as f32, self.screen.1 as f32);
+        let left = (self.pos.0 - w / 2.0).clamp(0.0, (sw - w).max(0.0));
+        let top = (sh - self.pos.1 - h).clamp(0.0, (sh - h).max(0.0));
+        (left, top, w, h)
     }
 
     fn surface_size(&self) -> (u32, u32) {
@@ -721,11 +764,14 @@ enum Message {
     RegionRedo,
     RegionCancel,
     DragStart,
-    /// A blank frame has been committed; the drag surface may now resize.
-    DragMorphNow,
-    DragSettleMorph,
-    DragSettleDone,
     DragLiveCheck,
+    /// A click on the drag surface: places the bar if it is following the
+    /// cursor after a click on the grip.
+    DragPlace,
+    /// The dropped bar has moved; it can show again.
+    DragLanded(window::Id),
+    /// The bar is showing in its new place; the drag surface can go.
+    DragSurfaceDone(window::Id),
     /// Two-phase mode morph: blank frame is up, do the actual resize.
     MorphNow,
     MorphBlankClear,
@@ -1346,62 +1392,69 @@ fn update_message(app: &mut App, message: Message) -> Task<Message> {
 
         Message::DragStart => {
             // Panels close so the drag carries just the bar.
-            //
-            // Two-phase like every other resize: transparent frame, then
-            // resize, so the stale buffer the compositor flashes is invisible.
             app.show_picker = false;
             if app.mode == Mode::Settings {
                 app.mode = Mode::Dock;
             }
             app.dragging = true;
-            app.drag_settling = false;
             app.drag_live = false;
+            app.drag_landing = false;
             app.drag_grab = None;
             app.drag_moved = false;
             app.drag_armed = false;
             app.drag_origin = app.pos;
-            Task::perform(tokio::time::sleep(Duration::from_millis(35)), |_| {
-                Message::DragMorphNow
-            })
-        }
-        Message::DragMorphNow => {
-            if app.dragging && !app.drag_live {
-                Task::batch([
-                    app.morph_fullscreen(),
-                    // Safety net: if the compositor never confirms, bail out
-                    // of the drag instead of leaving an invisible bar.
-                    Task::perform(tokio::time::sleep(Duration::from_millis(500)), |_| {
-                        Message::DragLiveCheck
-                    }),
-                ])
-            } else {
-                Task::none()
+            let (left, top, _, _) = app.bar_box();
+            app.drag_bar_origin = Vector::new(left, top);
+            let mut tasks = Vec::new();
+            if let Some(old) = app.drag_surface.take() {
+                tasks.push(Task::done(Message::RemoveWindow(old)));
             }
+            let id = window::Id::unique();
+            app.drag_surface = Some(id);
+            tasks.push(Task::done(Message::NewLayerShell {
+                settings: drag_settings(),
+                id,
+            }));
+            // If the compositor never shows the drag surface, give up on the
+            // drag rather than leave the bar unmovable.
+            tasks.push(Task::perform(
+                tokio::time::sleep(Duration::from_millis(500)),
+                |_| Message::DragLiveCheck,
+            ));
+            Task::batch(tasks)
         }
         Message::DragLiveCheck => {
             if app.dragging && !app.drag_live {
                 app.dragging = false;
-                app.drag_settling = true;
-                settle_tasks(app)
+                drop_drag_surface(app)
             } else {
                 Task::none()
             }
         }
-        Message::DragSettleMorph => {
-            if app.drag_settling {
-                Task::batch([
-                    app.morph(),
-                    Task::perform(tokio::time::sleep(Duration::from_millis(160)), |_| {
-                        Message::DragSettleDone
-                    }),
-                ])
+        Message::DragPlace => {
+            if app.dragging && app.drag_armed {
+                end_drag(app)
             } else {
                 Task::none()
             }
         }
-        Message::DragSettleDone => {
-            app.drag_settling = false;
-            Task::none()
+        Message::DragLanded(id) => {
+            if app.drag_surface == Some(id) && !app.dragging {
+                app.drag_landing = false;
+                Task::perform(tokio::time::sleep(Duration::from_millis(100)), move |_| {
+                    Message::DragSurfaceDone(id)
+                })
+            } else {
+                Task::none()
+            }
+        }
+        Message::DragSurfaceDone(id) => {
+            if app.drag_surface == Some(id) && !app.dragging {
+                app.drag_surface = None;
+                Task::done(Message::RemoveWindow(id))
+            } else {
+                Task::none()
+            }
         }
 
         Message::Started(generation, output) => {
@@ -1485,12 +1538,21 @@ fn cancel_countdown(app: &mut App) -> Task<Message> {
 
 fn on_event(app: &mut App, id: window::Id, ev: Event) -> Task<Message> {
     match ev {
-        Event::Window(iced::window::Event::Resized(_))
+        Event::Window(iced::window::Event::Opened { .. } | iced::window::Event::Resized(_))
             if app.panel.is_some_and(|(panel, _)| panel == id) =>
         {
             if app.panel_anim_pending {
                 app.panel_anim = Some(Instant::now());
                 app.panel_anim_pending = false;
+            }
+            Task::none()
+        }
+        Event::Window(
+            iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size),
+        ) if app.drag_surface == Some(id) => {
+            if app.dragging {
+                app.drag_live = true;
+                app.screen = (size.width as u32, size.height as u32);
             }
             Task::none()
         }
@@ -1502,35 +1564,32 @@ fn on_event(app: &mut App, id: window::Id, ev: Event) -> Task<Message> {
                 && size.1 as f32 >= app.screen.1 as f32 * 0.7;
             // A resize landing means any two-phase morph is complete.
             app.morph_blank = false;
-            if !fullscreen && app.drag_settling {
-                // The surface is back to bar size: the drop has landed.
-                app.drag_settling = false;
-            }
-            if fullscreen {
-                if app.dragging {
-                    // Cursor coords are global from here on.
-                    app.drag_live = true;
-                    app.screen = size;
-                } else if matches!(app.mode, Mode::RegionSelect | Mode::RegionReady) {
-                    // The overlay covers the output, so this is also the
-                    // truest screen size — correct boot-time detection.
-                    app.overlay_size = Some(size);
-                    app.screen = size;
-                }
+            if fullscreen && matches!(app.mode, Mode::RegionSelect | Mode::RegionReady) {
+                // The overlay covers the output, so this is also the
+                // truest screen size — correct boot-time detection.
+                app.overlay_size = Some(size);
+                app.screen = size;
             }
             Task::none()
         }
         Event::Mouse(mouse::Event::CursorMoved { position }) => {
             app.cursor = position;
-            if app.dragging && app.drag_live {
-                let base = floating_surface(app.mode, app.scale, false);
-                let (w, h) = (base.0 as f32, base.1 as f32);
+            let global = if app.drag_surface == Some(id) {
+                Some(position)
+            } else if id == app.bar {
+                Some(position + app.drag_bar_origin)
+            } else {
+                None
+            };
+            if app.dragging
+                && app.drag_live
+                && let Some(position) = global
+            {
+                let (left, top, w, h) = app.bar_box();
                 let (sw, sh) = (app.screen.0 as f32, app.screen.1 as f32);
-                let grab = *app.drag_grab.get_or_insert_with(|| {
-                    let left = (app.pos.0 - w / 2.0).clamp(0.0, (sw - w).max(0.0));
-                    let top = (sh - app.pos.1 - h).clamp(0.0, (sh - h).max(0.0));
-                    Vector::new(position.x - left, position.y - top)
-                });
+                let grab = *app
+                    .drag_grab
+                    .get_or_insert_with(|| Vector::new(position.x - left, position.y - top));
                 app.pos.0 = (position.x - grab.x + w / 2.0).clamp(0.0, sw);
                 app.pos.1 = (sh - (position.y - grab.y) - h).clamp(0.0, sh);
                 let traveled =
@@ -1553,21 +1612,12 @@ fn on_event(app: &mut App, id: window::Id, ev: Event) -> Task<Message> {
                 Task::none()
             }
         }
-        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-            if app.dragging && app.drag_armed =>
-        {
-            end_drag(app)
-        }
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
             ..
         }) if app.dragging => {
             app.pos = app.drag_origin;
-            app.dragging = false;
-            app.drag_settling = true;
-            app.drag_live = false;
-            app.drag_grab = None;
-            settle_tasks(app)
+            drop_bar(app)
         }
         Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             if app.mode == Mode::RegionSelect =>
@@ -1781,22 +1831,55 @@ fn menu_apply(app: &mut App, menu: Menu, index: usize) {
 }
 
 /// Drop the bar at its current position and remember it across restarts.
-/// The re-anchor is two-phase (blank frame, then morph) like the drag start.
 fn end_drag(app: &mut App) -> Task<Message> {
-    app.dragging = false;
-    app.drag_settling = true;
-    app.drag_live = false;
-    app.drag_grab = None;
     app.config.dock_pos = Some(app.pos);
     app.config.save();
-    settle_tasks(app)
+    drop_bar(app)
 }
 
-/// Blank frame first, then the settle morph.
-fn settle_tasks(_app: &App) -> Task<Message> {
-    Task::perform(tokio::time::sleep(Duration::from_millis(35)), |_| {
-        Message::DragSettleMorph
-    })
+/// Move the bar surface, still hidden, to where the drag surface shows the
+/// bar; then show it there, and only then take the drag surface away. Its
+/// size does not change, so there is no stale buffer to flash, and the bar
+/// is on screen at the drop point throughout.
+fn drop_bar(app: &mut App) -> Task<Message> {
+    let landing = app.drag_live;
+    app.dragging = false;
+    app.drag_live = false;
+    app.drag_armed = false;
+    app.drag_grab = None;
+    let Some(id) = app.drag_surface.filter(|_| landing) else {
+        return Task::batch([app.morph(), drop_drag_surface(app)]);
+    };
+    app.drag_landing = true;
+    Task::batch([
+        app.morph(),
+        Task::perform(tokio::time::sleep(Duration::from_millis(60)), move |_| {
+            Message::DragLanded(id)
+        }),
+    ])
+}
+
+fn drop_drag_surface(app: &mut App) -> Task<Message> {
+    match app.drag_surface.take() {
+        Some(id) => Task::done(Message::RemoveWindow(id)),
+        None => Task::none(),
+    }
+}
+
+/// The surface a drag happens on: the whole output, above everything, with
+/// the keyboard so Esc can cancel.
+fn drag_settings() -> NewLayerShellSettings {
+    NewLayerShellSettings {
+        size: None,
+        layer: Layer::Overlay,
+        anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+        exclusive_zone: Some(-1),
+        margin: Some((0, 0, 0, 0)),
+        keyboard_interactivity: KeyboardInteractivity::Exclusive,
+        output_option: OutputOption::Active,
+        events_transparent: false,
+        namespace: None,
+    }
 }
 
 /// A resize makes the compositor flash the previous buffer at the new
@@ -1836,18 +1919,17 @@ fn view(app: &App, id: window::Id) -> Element<'_, Message> {
     {
         return panel_view(app, kind);
     }
+    if app.drag_surface == Some(id) {
+        return drag_overlay(app);
+    }
     if id != app.bar {
         return Space::new().width(Length::Fill).height(Length::Fill).into();
     }
-    // Around every surface resize (drag or mode morph) nothing is drawn:
-    // whatever stale buffer the compositor briefly shows at the new
-    // geometry is fully transparent, so the UI can blink but never flash
-    // or shake somewhere else.
-    if app.morph_blank || app.drag_settling || (app.dragging && !app.drag_live) {
+    // Around every mode morph nothing is drawn: whatever stale buffer the
+    // compositor briefly shows at the new geometry is fully transparent, so
+    // the UI can blink but never flash or shake somewhere else.
+    if app.morph_blank || (app.dragging && app.drag_live) || app.drag_landing {
         return Space::new().width(Length::Fill).height(Length::Fill).into();
-    }
-    if app.dragging {
-        return drag_overlay(app);
     }
     match app.mode {
         Mode::RegionSelect => region_overlay(app),
@@ -1864,7 +1946,7 @@ fn view(app: &App, id: window::Id) -> Element<'_, Message> {
 /// The panel surface: the panel alone, hugging the edge the bar is on, with
 /// the rest of the surface left as dropdown headroom.
 fn panel_view(app: &App, kind: Panel) -> Element<'_, Message> {
-    if app.dragging || app.drag_settling {
+    if app.dragging {
         return Space::new().width(Length::Fill).height(Length::Fill).into();
     }
     let content = match kind {
@@ -1887,14 +1969,9 @@ fn reveal<'a>(app: &App, panel: Element<'a, Message>, full_height: f32) -> Eleme
         return panel;
     }
     let eased = 1.0 - (1.0 - t).powi(3);
-    let align_y = if app.panels_below() {
-        iced::alignment::Vertical::Top
-    } else {
-        iced::alignment::Vertical::Bottom
-    };
     container(panel)
         .height(full_height * eased)
-        .align_y(align_y)
+        .align_y(app.bar_edge())
         .clip(true)
         .into()
 }
@@ -1906,26 +1983,17 @@ fn stack_items<'a>(app: &App, items: Vec<Element<'a, Message>>) -> Element<'a, M
     for item in items {
         col = col.push(item);
     }
-    let align_y = if app.panels_below() {
-        iced::alignment::Vertical::Top
-    } else {
-        iced::alignment::Vertical::Bottom
-    };
     container(col)
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
-        .align_y(align_y)
+        .align_y(app.bar_edge())
         .into()
 }
 
 /// The bar drawn at the cursor inside the fullscreen drag surface.
 fn drag_overlay(app: &App) -> Element<'_, Message> {
-    let base = floating_surface(app.mode, app.scale, false);
-    let (w, h) = (base.0 as f32, base.1 as f32);
-    let (sw, sh) = (app.screen.0 as f32, app.screen.1 as f32);
-    let left = (app.pos.0 - w / 2.0).clamp(0.0, (sw - w).max(0.0));
-    let top = (sh - app.pos.1 - h).clamp(0.0, (sh - h).max(0.0));
+    let (left, top, w, h) = app.bar_box();
 
     let bar = if app.mode == Mode::Compact {
         compact_pill(app)
@@ -1945,7 +2013,7 @@ fn drag_overlay(app: &App) -> Element<'_, Message> {
     } else {
         Space::new().into()
     };
-    column![
+    let placed = column![
         Space::new().height(top),
         row![
             Space::new().width(left),
@@ -1954,11 +2022,18 @@ fn drag_overlay(app: &App) -> Element<'_, Message> {
                     .width(w)
                     .height(h)
                     .align_x(Alignment::Center)
-                    .align_y(iced::alignment::Vertical::Bottom),
+                    .align_y(app.bar_edge()),
                 container(hint).width(w).align_x(Alignment::Center),
             ]
             .spacing(app.s(8.0)),
         ],
+    ];
+    // The bar here is a picture of the bar: a click places it rather than
+    // pressing whichever of its buttons is under the cursor.
+    stack![
+        placed,
+        mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(Message::DragPlace),
     ]
     .into()
 }
@@ -2032,7 +2107,7 @@ fn dock_bar(app: &App) -> Element<'_, Message> {
             .color(theme::TEXT_MUTED),
     ]
     .spacing(s(2.0))
-    .width(s(136.0));
+    .width(Length::Fill);
 
     let capture = button(
         row![
@@ -2079,6 +2154,7 @@ fn dock_bar(app: &App) -> Element<'_, Message> {
     container(bar)
         .style(theme::dock(app.scale))
         .padding([s(8.0), s(10.0)])
+        .width(s(DOCK_WIDTH))
         .into()
 }
 
@@ -2273,19 +2349,7 @@ fn settings_panel(app: &App) -> Element<'_, Message> {
     let mic_active = matches!(app.config.mix, SoundMix::Mic | SoundMix::MicAndSystem);
     let sys_active = matches!(app.config.mix, SoundMix::System | SoundMix::MicAndSystem);
 
-    let panel = column![
-        row![
-            text("Recorder settings")
-                .size(s(18.0))
-                .font(theme::BRAND)
-                .color(theme::TEXT)
-                .width(Length::Fill),
-            button(icon(icons::X, s(16.0)))
-                .style(theme::ghost)
-                .padding(s(4.0))
-                .on_press(Message::SettingsToggle),
-        ]
-        .align_y(Alignment::Center),
+    let audio = column![
         section("AUDIO SOURCES"),
         setting_row(icons::MIC, "Microphone", Menu::Mic, mic_active),
         setting_row(icons::VOLUME, "Desktop audio", Menu::System, sys_active),
@@ -2295,6 +2359,13 @@ fn settings_panel(app: &App) -> Element<'_, Message> {
             Menu::Mix,
             app.config.mix != SoundMix::None
         ),
+        section("SAVING"),
+        setting_row(icons::FOLDER, "Save to", Menu::SaveDir, false),
+    ]
+    .spacing(s(11.0))
+    .width(Length::Fill);
+
+    let capture = column![
         section("CAPTURE"),
         setting_row(
             icons::SLIDERS,
@@ -2309,14 +2380,14 @@ fn settings_panel(app: &App) -> Element<'_, Message> {
             app.config.framerate == FrameRate::Fps60
         ),
         setting_row(icons::MONITOR, "Resolution", Menu::Quality, false),
-        setting_row(icons::FOLDER, "Save to", Menu::SaveDir, false),
+        section("RECORDER"),
         setting_row(
             if app.config.show_recorder {
                 icons::EYE
             } else {
                 icons::EYE_OFF
             },
-            "Recorder in video",
+            "In video",
             Menu::ShowUi,
             app.config.show_recorder,
         ),
@@ -2328,11 +2399,31 @@ fn settings_panel(app: &App) -> Element<'_, Message> {
         ),
     ]
     .spacing(s(11.0))
-    .width(s(386.0));
+    // Its values are all short; device names, up to LABEL_LIMIT
+    // characters, get the rest of the width.
+    .width(s(220.0));
+
+    let panel = column![
+        row![
+            text("Recorder settings")
+                .size(s(18.0))
+                .font(theme::BRAND)
+                .color(theme::TEXT)
+                .width(Length::Fill),
+            button(icon(icons::X, s(16.0)))
+                .style(theme::ghost)
+                .padding(s(4.0))
+                .on_press(Message::SettingsToggle),
+        ]
+        .align_y(Alignment::Center),
+        row![audio, capture].spacing(s(24.0)),
+    ]
+    .spacing(s(11.0));
 
     container(panel)
         .style(theme::panel(app.scale))
         .padding([s(16.0), s(18.0)])
+        .width(s(DOCK_WIDTH))
         .into()
 }
 
