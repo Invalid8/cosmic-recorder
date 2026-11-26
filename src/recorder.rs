@@ -329,6 +329,9 @@ fn output_path(save_dir: Option<&PathBuf>) -> Result<PathBuf> {
 /// Generous: videorate needs a second frame before it emits the first.
 const NO_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
+const FINALIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Smaller than any real mp4 (ftyp + moov + mdat + a frame).
 const MIN_USABLE_OUTPUT: u64 = 1024;
 
@@ -731,6 +734,21 @@ struct Recording {
     /// The compositor can grant a stream and never send a frame; nothing
     /// errors, mp4mux just writes an empty file. This catches that.
     frames: Arc<AtomicU64>,
+    /// `pipewiresrc`, to tell a lost capture apart from other pipeline errors.
+    video_source: gst::Element,
+    /// Where the video branch is ended. A dead `pipewiresrc` cannot forward
+    /// EOS itself, so it is injected just downstream of it.
+    video_entry: gst::Pad,
+    audio_sources: Vec<gst::Element>,
+}
+
+/// A finished recording that was written to disk.
+#[derive(Debug, Clone)]
+pub struct Recorded {
+    pub path: PathBuf,
+    /// The screen capture ended before the user stopped: the video freezes at
+    /// that point, but everything captured up to it is in the file.
+    pub capture_lost: bool,
 }
 
 fn make(factory: &str) -> Result<gst::Element> {
@@ -822,6 +840,10 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
 
     // Raw 1080p is ~8 MB a frame, so cap the video queue by buffer count.
     let src_queue = queue(5, 0)?;
+    let video_source = source.clone();
+    let video_entry = src_queue
+        .static_pad("sink")
+        .context("queue has no sink pad")?;
 
     let framerate = config.framerate.value();
 
@@ -939,6 +961,7 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
     // ── audio ────────────────────────────────────────────────────────────
     let mut valves = vec![video_valve];
     let mut mic_source = None;
+    let mut audio_sources = Vec::new();
     let mut audio_tail: Option<gst::Element> = None;
 
     if config.mix != SoundMix::None {
@@ -959,6 +982,7 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
             };
             sources.push(audio_source(&device, config.profile)?);
         }
+        audio_sources = sources.iter().map(|chain| chain[0].clone()).collect();
 
         // Two sources are blended through audiomixer, which resamples and
         // time-aligns its inputs (unlike `adder`, which just sums samples and
@@ -1054,6 +1078,9 @@ fn build(config: &Config, stream: &PortalStream) -> Result<Recording> {
         pause_offset,
         paused_since: None,
         frames,
+        video_source,
+        video_entry,
+        audio_sources,
     })
 }
 
@@ -1115,8 +1142,16 @@ pub async fn record(
     started: oneshot::Sender<PathBuf>,
     stop: oneshot::Receiver<()>,
     control: mpsc::UnboundedReceiver<Control>,
-) -> Result<PathBuf> {
+) -> Result<Recorded> {
     gst::init()?;
+
+    let backend = match watch_portal_backend().await {
+        Ok(backend) => backend,
+        Err(e) => {
+            stream.close().await;
+            return Err(e);
+        }
+    };
 
     let mut recording = match build(&config, &stream) {
         Ok(recording) => recording,
@@ -1161,18 +1196,21 @@ pub async fn record(
     }
     let _ = started.send(recording.output.clone());
 
-    let result = run_until_stopped(&mut recording, stop, control).await;
-    let _ = recording.pipeline.set_state(gst::State::Null);
+    let result = run_until_stopped(&mut recording, stop, control, backend).await;
+    shut_down(&recording.pipeline).await;
     // The compositor keeps capturing until the session is closed, so this must
     // happen on every path out, not just the happy one.
     stream.close().await;
 
-    if let Err(e) = result {
-        // Without a clean EOS the mp4 has no header and cannot play —
-        // don't leave the corpse in the save folder.
-        let _ = fs::remove_file(&recording.output);
-        return Err(e);
-    }
+    let capture_lost = match result {
+        Ok(capture_lost) => capture_lost,
+        Err(e) => {
+            // Without a clean EOS the mp4 has no header and cannot play —
+            // don't leave the corpse in the save folder.
+            let _ = fs::remove_file(&recording.output);
+            return Err(e);
+        }
+    };
 
     // EOS completing is not proof of a usable file: mp4mux writes an empty one
     // if a branch never produced data.
@@ -1186,7 +1224,50 @@ pub async fn record(
              captured, so nothing was saved"
         );
     }
-    Ok(recording.output)
+    Ok(Recorded {
+        path: recording.output,
+        capture_lost,
+    })
+}
+
+/// The process behind COSMIC's screencast portal. When it dies, every stream
+/// it was serving dies with it: `pipewiresrc` just stops receiving frames, and
+/// the portal frontend sends the client no `Session.Closed`. The bus name
+/// dropping is the only notice.
+const PORTAL_BACKEND: &str = "org.freedesktop.impl.portal.desktop.cosmic";
+
+async fn watch_portal_backend() -> Result<zbus::fdo::NameOwnerChangedStream> {
+    let connection = zbus::Connection::session().await?;
+    let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
+    dbus.receive_name_owner_changed_with_args(&[(0, PORTAL_BACKEND)])
+        .await
+        .context("cannot watch the screencast portal")
+}
+
+async fn portal_backend_lost(changes: &mut zbus::fdo::NameOwnerChangedStream) {
+    use futures_util::StreamExt;
+    while let Some(change) = changes.next().await {
+        if change.args().is_ok_and(|args| args.new_owner().is_none()) {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// GStreamer state changes block, and on a pipeline with a dead source they
+/// can block indefinitely. Run off the async runtime, and give up waiting
+/// rather than leave the caller stuck on "Saving…".
+async fn shut_down(pipeline: &gst::Pipeline) {
+    let pipeline = pipeline.clone();
+    let stopping = tokio::task::spawn_blocking(move || {
+        let _ = pipeline.set_state(gst::State::Null);
+    });
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, stopping)
+        .await
+        .is_err()
+    {
+        eprintln!("cosmic-recorder: the pipeline did not shut down; abandoning it");
+    }
 }
 
 fn apply_control(recording: &mut Recording, command: Control) {
@@ -1228,16 +1309,28 @@ fn apply_control(recording: &mut Recording, command: Control) {
 
 /// Watches the bus so a mid-recording failure surfaces instead of silently
 /// producing a broken file. Finalizes via EOS — mp4mux needs it for the header.
+///
+/// Returns whether the screen capture was lost before the user stopped. That
+/// is not an error: everything captured until then is still worth saving.
 async fn run_until_stopped(
     recording: &mut Recording,
     mut stop: oneshot::Receiver<()>,
     mut control: mpsc::UnboundedReceiver<Control>,
-) -> Result<()> {
+    mut backend: zbus::fdo::NameOwnerChangedStream,
+) -> Result<bool> {
     use futures_util::StreamExt;
     use gst::MessageView;
 
     let describe = |e: &gst::message::Error| {
         anyhow::anyhow!("{} ({})", e.error(), e.debug().unwrap_or_default())
+    };
+    let video_source = recording.video_source.clone();
+    let from_capture = move |msg: &gst::Message| msg.src() == Some(video_source.upcast_ref());
+    let report_lost = || {
+        eprintln!(
+            "cosmic-recorder: the screen capture ended unexpectedly (the screen-share portal \
+             stopped); saving what was recorded"
+        )
     };
 
     let bus = recording.pipeline.bus().expect("pipeline has no bus");
@@ -1248,11 +1341,17 @@ async fn run_until_stopped(
     let frame_deadline = tokio::time::sleep(NO_FRAME_TIMEOUT);
     tokio::pin!(frame_deadline);
     let mut frames_checked = false;
+    let mut capture_lost = false;
 
     loop {
         tokio::select! {
             // Sender dropped counts as a stop request too.
             _ = &mut stop => break,
+            _ = portal_backend_lost(&mut backend) => {
+                report_lost();
+                capture_lost = true;
+                break;
+            }
             _ = &mut frame_deadline, if !frames_checked => {
                 frames_checked = true;
                 if recording.frames.load(Ordering::Relaxed) == 0 {
@@ -1271,12 +1370,18 @@ async fn run_until_stopped(
                 apply_control(recording, command);
             }
             msg = messages.next() => {
-                if let Some(msg) = msg
-                    && let MessageView::Error(e) = msg.view()
-                {
-                    bail!("recording failed: {}", describe(e));
+                let Some(msg) = msg else {
+                    bail!("pipeline stopped unexpectedly");
+                };
+                match msg.view() {
+                    MessageView::Error(_) if from_capture(&msg) => {
+                        report_lost();
+                        capture_lost = true;
+                        break;
+                    }
+                    MessageView::Error(e) => bail!("recording failed: {}", describe(e)),
+                    _ => bail!("pipeline stopped unexpectedly"),
                 }
-                bail!("pipeline stopped unexpectedly");
             }
         }
     }
@@ -1284,8 +1389,22 @@ async fn run_until_stopped(
     // A closed valve would swallow the last buffers; reopen before finalizing.
     apply_control(recording, Control::SetPaused(false));
 
-    recording.pipeline.send_event(gst::event::Eos::new());
-    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+    // Not `pipeline.send_event`: that hands EOS to each source, and a source
+    // can block taking it. With the capture gone the muxer waits on video
+    // forever, the audio branch backs up behind it, and pulsesrc never
+    // returns from the EOS — which, called here, froze the whole task. Ending
+    // video first unblocks the muxer, and the blocking calls run off the
+    // runtime so the timeout below always fires.
+    let video_entry = recording.video_entry.clone();
+    let audio_sources = recording.audio_sources.clone();
+    tokio::task::spawn_blocking(move || {
+        video_entry.send_event(gst::event::Eos::new());
+        for source in &audio_sources {
+            source.send_event(gst::event::Eos::new());
+        }
+    });
+
+    tokio::time::timeout(FINALIZE_TIMEOUT, async {
         loop {
             tokio::select! {
                 // Force-stop can still land while the file is finalizing.
@@ -1299,7 +1418,15 @@ async fn run_until_stopped(
                         bail!("bus closed before EOS");
                     };
                     match msg.view() {
-                        MessageView::Eos(_) => return Ok(()),
+                        MessageView::Eos(_) => return Ok(capture_lost),
+                        // The capture can die while the rest finalizes; the
+                        // video branch has already been ended, so carry on.
+                        MessageView::Error(_) if from_capture(&msg) => {
+                            if !capture_lost {
+                                report_lost();
+                            }
+                            capture_lost = true;
+                        }
                         MessageView::Error(e) => bail!("while finalizing: {}", describe(e)),
                         _ => {}
                     }

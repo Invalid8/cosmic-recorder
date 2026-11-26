@@ -611,7 +611,7 @@ enum Message {
     /// A discarded grant has been handed back to the compositor.
     PortalClosed,
     Started(u64, PathBuf),
-    Finished(u64, Result<PathBuf, String>),
+    Finished(u64, Result<recorder::Recorded, String>),
     /// Quit, now that any recording has finished saving.
     QuitNow,
     Tick,
@@ -903,8 +903,12 @@ async fn notify_saved(path: PathBuf) {
 }
 
 /// "Saved to Videos" — the dash shows where, not the file name.
-fn saved_status(path: &std::path::Path) -> String {
-    let folder = path
+fn saved_status(recorded: &recorder::Recorded) -> String {
+    if recorded.capture_lost {
+        return String::from("Screen share ended early — saved what was recorded");
+    }
+    let folder = recorded
+        .path
         .parent()
         .and_then(|dir| dir.file_name())
         .map(|name| name.to_string_lossy().into_owned())
@@ -1265,9 +1269,11 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 let mut tasks = vec![morph_soft(app)];
                 end_recording_ui(app);
                 match result {
-                    Ok(path) => {
-                        app.status = saved_status(&path);
-                        tasks.push(Task::perform(notify_saved(path), |_| Message::Noop));
+                    Ok(recorded) => {
+                        app.status = saved_status(&recorded);
+                        tasks.push(Task::perform(notify_saved(recorded.path), |_| {
+                            Message::Noop
+                        }));
                     }
                     Err(e) => {
                         // The dash only has room for a short friendly line.
@@ -1282,7 +1288,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             } else if app.recording.is_none() {
                 // A force-stopped session finished after all; report quietly.
                 app.status = match result {
-                    Ok(path) => saved_status(&path),
+                    Ok(recorded) => saved_status(&recorded),
                     Err(e) => friendly_error(&e),
                 };
                 Task::none()

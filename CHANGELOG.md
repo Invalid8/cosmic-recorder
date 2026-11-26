@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Stopping a recording could hang forever, leaving a zero-byte file and a dock
+  stuck on "Saving…" until a force-stop. When the screen capture had died, the
+  muxer waited on video indefinitely, the audio branch backed up behind it, and
+  sending EOS blocked inside `pulsesrc` — on the async runtime, so neither the
+  finalize timeout nor force-stop could run. The video branch is now ended
+  directly, downstream of `pipewiresrc`, and every blocking GStreamer call runs
+  off the runtime.
+- A recording whose screen capture died mid-way was either lost outright or
+  reported "Saved" with the picture frozen from that point on. The recorder now
+  notices when COSMIC's screencast portal goes away, finalizes on its own and
+  keeps what was captured, saying the capture ended early. Early builds of
+  `xdg-desktop-portal-cosmic` 1.11 crashed a second or two into every
+  screencast (`create_frame sent before the previous frame was destroyed`,
+  [xdg-desktop-portal-cosmic#384](https://github.com/pop-os/xdg-desktop-portal-cosmic/issues/384));
+  the portal is fixed upstream, but any crash of it is handled the same way.
+
 ## [0.3.0] — 2026-09-04
 
 The quality release: recordings pick a real hardware encoder, honour a
