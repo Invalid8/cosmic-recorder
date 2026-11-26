@@ -39,53 +39,14 @@ only the unit tests exercise the multi-display paths.
 
 ### 2. Surface morphing is a stack of timing workarounds
 
-Five hard-coded `sleep`s (35/160/250/300/500 ms) and three fallback timers hide
-the compositor presenting a stale buffer at new geometry during a resize. Seven
-boolean fields on `App` encode the resulting state machine.
+Hard-coded `sleep`s (35/160/250/500 ms) and fallback timers hide the compositor
+presenting a stale buffer at new geometry while the bar resizes, and a set of
+boolean fields on `App` encodes the resulting state machine.
 
-**Reported symptom:** the dock flashes when a panel is *closed*, and when it is
-dragged by the grip. Closing is the worse of the two, and the cause is
-structural — the single surface must shrink from the panel's height (600 design
-px) back to the bar's (78), and the compositor shows the old buffer at the new
-geometry while it does.
-
-**Why a separate panel surface is the fix:** with the panel on its own surface,
-the bar never resizes to make room. Opening creates a second surface above it;
-closing destroys only that one. The bar stays continuously mapped, so there is
-nothing to flash.
-
-**API facts established (the non-obvious part):**
-
-- Extra surfaces are **only** available in multi-window mode. In single-window
-  `application` mode the `to_layer_message` macro generates just the geometry
-  actions — `AnchorChange`, `SetInputRegion`, `AnchorSizeChange`, `LayerChange`,
-  `MarginChange`, `SizeChange`, `ExclusiveZoneChange`,
-  `KeyboardInteractivityChange`. There is **no** `NewPopUp`, `NewMenu` or
-  `NewLayerShell`. So a popup-based shortcut does not exist.
-- Multi-window mode is `#[to_layer_message(multi)]`, and every geometry action
-  gains a named `id` field: `Message::MarginChange { id, margin }`,
-  `Message::AnchorSizeChange { id, anchor, size }`, and so on. Every existing
-  call site changes.
-- The entry point becomes `iced_layershell::build_pattern::daemon`, whose
-  `view` is `Fn(&State, window::Id) -> Element` — per surface, so `view` must
-  dispatch on which surface it is drawing.
-- `boot()` returns `(State, Task<Message>)`, so the first surface is opened by
-  returning a `NewLayerShell` task; with `StartMode::Background` no surface
-  exists until then.
-- Surfaces are created with `Message::NewLayerShell { settings, id }` using
-  `NewLayerShellSettings` (size, layer, anchor, exclusive_zone, margin,
-  keyboard_interactivity, output_option, events_transparent, namespace) and
-  destroyed with `Message::RemoveWindow(id)`.
-
-**Scope:** the bar can keep morphing exactly as it does now, targeted at its own
-id — only panels need to move to a second surface. That is far smaller than
-converting every mode, and it addresses the reported symptom.
-
-**Not attempted.** Whether it actually looks better is a visual property that
-cannot be checked without a person watching: creating and destroying surfaces
-trades a stale buffer for a brief map/unmap gap, which may or may not read as an
-improvement. A previous surface-input change was shipped on exactly that kind of
-unverifiable assumption and had to be reverted.
+Settings panels no longer go through this: they have their own surface, so
+closing one destroys it instead of shrinking the bar, and the flash on close is
+gone. What remains is the bar morphing between its own modes, and the flash
+when the dock is dragged by the grip.
 
 ### 3. The capture stream intermittently delivers no frames
 
@@ -109,10 +70,10 @@ produced a zero-byte file reported as "Saved".
 A layer surface cannot draw outside its own bounds, and a `pick_list` menu is
 drawn in an overlay layer *inside* the same surface.
 
-**Measured, not assumed:** the settings surface is 600 design px, the panel
-content is ~320, and a menu row is ~21 — so a dropdown has roughly 280 px of
-headroom. The largest list here (desktop audio, 5 entries) needs ~110. Clipping
-would need about **25 audio devices**, so this does not bite in practice.
+**Measured, not assumed:** the panel surface leaves a dropdown 252 design px
+of headroom, and a menu row is ~21. The largest list here (desktop audio, 5
+entries) needs ~110. Clipping would need about **25 audio devices**, so this
+does not bite in practice.
 
 Left open because the headroom is a coincidence of the current layout rather
 than anything enforced. **Fix:** `LayerShellCustomAction::NewMenu`, which makes

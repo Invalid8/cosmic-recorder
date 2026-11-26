@@ -4,7 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.1] — 2026-11-26
+
+A reliability release: a recording no longer hangs or is lost when the screen
+capture dies, and closing a settings panel no longer makes the dock flash.
 
 ### Fixed
 
@@ -23,6 +26,11 @@ All notable changes to this project are documented here. The format follows
   screencast (`create_frame sent before the previous frame was destroyed`,
   [xdg-desktop-portal-cosmic#384](https://github.com/pop-os/xdg-desktop-portal-cosmic/issues/384));
   the portal is fixed upstream, but any crash of it is handled the same way.
+- Closing a settings panel or picker made the dock flash, because the bar had
+  to shrink back from the panel's height and the compositor briefly showed the
+  old buffer at the new size. Panels now have their own surface: closing one
+  removes it and leaves the bar untouched. The dock also stays where you put it
+  on short screens, where the panel used to push it down.
 
 ## [0.3.0] — 2026-09-04
 
@@ -221,5 +229,6 @@ Initial version: floating dock, region and full-screen capture, mic/system/
 mixed audio, pause, quality cap, panel indicator, COSMIC panel applet, CLI
 mode.
 
+[0.3.1]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.3.1
 [0.3.0]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.2.0

@@ -7,7 +7,7 @@ by both crates:
 
 ```toml
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 ```
 
 ```toml
@@ -20,7 +20,7 @@ binary reports it:
 
 ```
 $ cosmic-recorder --version
-cosmic-recorder 0.3.0
+cosmic-recorder 0.3.1
 ```
 
 Pre-1.0, the minor number moves for behaviour changes and the patch number for
@@ -37,7 +37,7 @@ still open in [known-issues.md](known-issues.md).
 # 2. move CHANGELOG.md's "Unreleased" section under the new version
 cargo build --release && cargo test
 ./packaging/build-deb.sh
-git commit -am "release 0.3.0" && git tag -a v0.3.0 -m "0.3.0"
+git commit -am "release 0.3.1" && git tag -a v0.3.1 -m "0.3.1"
 ```
 
 ## The `.deb`
@@ -46,8 +46,8 @@ git commit -am "release 0.3.0" && git tag -a v0.3.0 -m "0.3.0"
 `dpkg-deb`. It needs no `debhelper`, no `cargo-deb`, and no root.
 
 ```bash
-./packaging/build-deb.sh          # → dist/cosmic-recorder_0.3.0_amd64.deb
-sudo apt install ./dist/cosmic-recorder_0.3.0_amd64.deb
+./packaging/build-deb.sh          # → dist/cosmic-recorder_0.3.1_amd64.deb
+sudo apt install ./dist/cosmic-recorder_0.3.1_amd64.deb
 ```
 
 ### What lands where
@@ -106,9 +106,9 @@ dpkg-deb -f dist/cosmic-recorder_*.deb Depends | tr ',' '\n' \
 ### Verifying a build
 
 ```bash
-dpkg-deb --info    dist/cosmic-recorder_0.3.0_amd64.deb   # control fields
-dpkg-deb --contents dist/cosmic-recorder_0.3.0_amd64.deb  # file list
-lintian            dist/cosmic-recorder_0.3.0_amd64.deb   # policy check
+dpkg-deb --info    dist/cosmic-recorder_0.3.1_amd64.deb   # control fields
+dpkg-deb --contents dist/cosmic-recorder_0.3.1_amd64.deb  # file list
+lintian            dist/cosmic-recorder_0.3.1_amd64.deb   # policy check
 ```
 
 ### Reproducibility
