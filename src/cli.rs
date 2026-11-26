@@ -16,7 +16,7 @@ pub fn run(config: Config) -> Result<()> {
         let (stop_tx, stop_rx) = oneshot::channel();
         let (_control_tx, control_rx) = mpsc::unbounded_channel();
 
-        let recording = tokio::spawn(recorder::record(
+        let mut recording = tokio::spawn(recorder::record(
             config, stream, started_tx, stop_rx, control_rx,
         ));
 
@@ -34,12 +34,22 @@ pub fn run(config: Config) -> Result<()> {
             }
         }
 
-        tokio::signal::ctrl_c().await?;
-        println!("\nStopping — finalizing file…");
-        let _ = stop_tx.send(());
+        let finished = tokio::select! {
+            // The recording can end by itself, when the screen capture is lost.
+            finished = &mut recording => finished,
+            signal = tokio::signal::ctrl_c() => {
+                signal?;
+                println!("\nStopping — finalizing file…");
+                let _ = stop_tx.send(());
+                recording.await
+            }
+        };
 
-        let output = recording.await??;
-        println!("Saved {}", output.display());
+        let recorded = finished??;
+        if recorded.capture_lost {
+            println!("Screen sharing stopped before you did; the video ends where it stopped.");
+        }
+        println!("Saved {}", recorded.path.display());
         Ok(())
     })
 }
