@@ -39,14 +39,13 @@ only the unit tests exercise the multi-display paths.
 
 ### 2. Surface morphing is a stack of timing workarounds
 
-Hard-coded `sleep`s (35/160/250/500 ms) and fallback timers hide the compositor
-presenting a stale buffer at new geometry while the bar resizes, and a set of
-boolean fields on `App` encodes the resulting state machine.
+Hard-coded `sleep`s and fallback timers hide the compositor presenting a stale
+buffer at new geometry while the bar resizes between its own modes (dock,
+pill, countdown, region overlay), and boolean fields on `App` encode the
+resulting state machine.
 
-Settings panels no longer go through this: they have their own surface, so
-closing one destroys it instead of shrinking the bar, and the flash on close is
-gone. What remains is the bar morphing between its own modes, and the flash
-when the dock is dragged by the grip.
+Panels and dragging no longer go through this: each has its own surface, so
+the bar never resizes for them.
 
 ### 3. The capture stream intermittently delivers no frames
 
@@ -70,10 +69,11 @@ produced a zero-byte file reported as "Saved".
 A layer surface cannot draw outside its own bounds, and a `pick_list` menu is
 drawn in an overlay layer *inside* the same surface.
 
-**Measured, not assumed:** the panel surface leaves a dropdown 252 design px
-of headroom, and a menu row is ~21. The largest list here (desktop audio, 5
-entries) needs ~110. Clipping would need about **25 audio devices**, so this
-does not bite in practice.
+**Measured, not assumed:** the settings panel is 279 design px of a 453 px
+surface, which leaves a dropdown 174 px of headroom; a menu row is ~21. The
+largest list here (desktop audio, 5 entries) needs ~110. Clipping would need
+about **8 audio devices** on one list, and less headroom still when the screen
+is too short for the whole surface.
 
 Left open because the headroom is a coincidence of the current layout rather
 than anything enforced. **Fix:** `LayerShellCustomAction::NewMenu`, which makes
