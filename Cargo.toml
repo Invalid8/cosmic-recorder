@@ -2,7 +2,7 @@
 members = [".", "applet"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Invalid8/cosmic-recorder"
 edition = "2024"

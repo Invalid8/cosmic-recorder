@@ -4,7 +4,11 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.2] — 2026-11-26
+
+The dock stays on screen while you move it: no blank at either end of a drag,
+no jump when it lands. The settings panel fits beside the dock wherever it
+sits.
 
 ### Fixed
 
@@ -248,6 +252,7 @@ Initial version: floating dock, region and full-screen capture, mic/system/
 mixed audio, pause, quality cap, panel indicator, COSMIC panel applet, CLI
 mode.
 
+[0.3.2]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.3.2
 [0.3.1]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.3.1
 [0.3.0]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Invalid8/cosmic-recorder/releases/tag/v0.2.0
